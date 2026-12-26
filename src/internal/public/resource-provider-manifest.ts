@@ -29,18 +29,7 @@ export const RESOURCE_PROVIDER_PACKAGE_PREFIX = "jive-resource-provider-";
 export const STANDARD_CRUD_ACTIONS = ["create", "get", "list", "update", "remove"] as const;
 
 /** Arguments every connector call reserves; custom operations may not declare them (`spec` allowed with `authorizeAt: "createdIn"`). */
-export const RESERVED_OPERATION_ARGUMENTS = [
-  "id",
-  "parts",
-  "connection",
-  "caller",
-  "token",
-  "ctx",
-  "immutableIds",
-  "spec",
-  "changes",
-  "parent",
-] as const;
+export const RESERVED_OPERATION_ARGUMENTS = ["id", "parts", "connection", "caller", "token", "ctx", "immutableIds", "spec", "changes", "parent"] as const;
 
 const KIND_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -48,11 +37,52 @@ const SCOPED_PACKAGE_PATTERN = /^@[^/]+\/.+$/;
 const SCOPED_PROVIDER_SUFFIX_PREFIX = "resource-provider-";
 
 const JS_RESERVED_WORDS = new Set([
-  "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete",
-  "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "implements",
-  "import", "in", "instanceof", "interface", "let", "new", "null", "package", "private", "protected",
-  "public", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var",
-  "void", "while", "with", "yield",
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "implements",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "let",
+  "new",
+  "null",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "return",
+  "static",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
 ]);
 
 const RESERVED_MODULE_NAMES = new Set(["connection"]);
@@ -69,18 +99,15 @@ export const KindSchema = Schema.String.check(Schema.isPattern(KIND_PATTERN)).an
 
 export const IdentifierSchema = Schema.String.check(
   Schema.isPattern(IDENTIFIER_PATTERN),
-  Schema.makeFilter((value: string) =>
-    JS_RESERVED_WORDS.has(value) ? `"${value}" is a reserved JavaScript keyword` : true,
-  ),
+  Schema.makeFilter((value: string) => (JS_RESERVED_WORDS.has(value) ? `"${value}" is a reserved JavaScript keyword` : true)),
 );
 
 export const ResourceTypeNameSchema = Schema.String.check(
   Schema.isPattern(IDENTIFIER_PATTERN),
-  Schema.makeFilter((value: string) =>
-    UNSAFE_PROPERTY_NAMES.has(value) ? `"${value}" is a reserved Object property name` : true,
-  ),
+  Schema.makeFilter((value: string) => (UNSAFE_PROPERTY_NAMES.has(value) ? `"${value}" is a reserved Object property name` : true)),
 ).annotate({
-  description: 'A resource type name matching JavaScript property-key identifier syntax (e.g. "package" or "monitor"); reserved JavaScript keywords are allowed, while Object prototype property names ("__proto__", "constructor", "prototype") are rejected.',
+  description:
+    'A resource type name matching JavaScript property-key identifier syntax (e.g. "package" or "monitor"); reserved JavaScript keywords are allowed, while Object prototype property names ("__proto__", "constructor", "prototype") are rejected.',
 });
 
 export const SerializedIdArgumentSchema = Schema.Struct({
@@ -195,23 +222,7 @@ export const expectedKindForPackageName = (input: {
   });
 };
 
-const UNSAFE_SINGLE_SEGMENTS = [
-  "",
-  ".",
-  "..",
-  "*",
-  "a*b",
-  "a\\b",
-  "a?b",
-  "a#b",
-  "a%20b",
-  "a b",
-  "a\nb",
-  "a\tb",
-  "a\x00b",
-  "héllo",
-  "a/b",
-] as const;
+const UNSAFE_SINGLE_SEGMENTS = ["", ".", "..", "*", "a*b", "a\\b", "a?b", "a#b", "a%20b", "a b", "a\nb", "a\tb", "a\x00b", "héllo", "a/b"] as const;
 
 const UNSAFE_RAW_IDS = [
   "",
@@ -651,9 +662,7 @@ export const validateResourceProvider = (input: {
   );
   const moduleOwners = new Map<string, string>();
   const resourceTypes = Arr.getSomes(
-    types.map(([typeName, type]) =>
-      validateResourceType({ label: `resourceTypes.${typeName}`, problems, typeName, type, moduleOwners, permissionsByType }),
-    ),
+    types.map(([typeName, type]) => validateResourceType({ label: `resourceTypes.${typeName}`, problems, typeName, type, moduleOwners, permissionsByType })),
   );
   if (problems.length > 0) return Result.fail(problems);
 
@@ -692,9 +701,7 @@ export const extractResourceProviderManifest = (input: {
   const validate = (candidate: (typeof candidates)[number]) => validateResourceProvider({ ...candidate, packageName, maybeConfiguredKind });
 
   if (!Arr.isArrayNonEmpty(candidates)) {
-    return Result.fail([
-      `The main entry exports no ResourceProviderDefinition: export your provider (created with defineResourceProvider) from src/index.ts`,
-    ]);
+    return Result.fail([`The main entry exports no ResourceProviderDefinition: export your provider (created with defineResourceProvider) from src/index.ts`]);
   }
   if (candidates.length === 1) return validate(candidates[0]);
 
@@ -724,9 +731,7 @@ export const extractResourceProviderManifest = (input: {
   );
 
   if (Option.isNone(maybeSuperset)) {
-    const summary = validatedManifests
-      .map(({ manifest, keys }) => `${manifest.exportName} (${[...keys].sort().join(", ")})`)
-      .join(", ");
+    const summary = validatedManifests.map(({ manifest, keys }) => `${manifest.exportName} (${[...keys].sort().join(", ")})`).join(", ");
     const allKeys = new Set(validatedManifests.flatMap(({ keys }) => [...keys]));
     const maxSize = Math.max(...validatedManifests.map(({ keys }) => keys.size));
     const largest = validatedManifests.filter(({ keys }) => keys.size === maxSize);

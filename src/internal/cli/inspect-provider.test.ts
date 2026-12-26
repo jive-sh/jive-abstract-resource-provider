@@ -20,13 +20,15 @@ afterEach(() => {
   rmSync(SCRATCH_ROOT, { recursive: true, force: true });
 });
 
-const runFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
-  Effect.runPromise(pipe(effect, Effect.provide(BunFileSystem.layer)));
+const runFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) => Effect.runPromise(pipe(effect, Effect.provide(BunFileSystem.layer)));
 
 const writeFixture = (name: string, entrySource: string): string => {
   const dir = join(SCRATCH_ROOT, name);
   mkdirSync(join(dir, BUILT_BASE_DIR, "dist"), { recursive: true });
-  writeFileSync(join(dir, BUILT_MANIFEST_PATH), `${Formatter.formatJson({ name: `jive-resource-provider-${name}`, version: "0.1.0", files: ["dist", "src"] }, { space: 2 })}\n`);
+  writeFileSync(
+    join(dir, BUILT_MANIFEST_PATH),
+    `${Formatter.formatJson({ name: `jive-resource-provider-${name}`, version: "0.1.0", files: ["dist", "src"] }, { space: 2 })}\n`,
+  );
   writeFileSync(join(dir, BUILT_ENTRY_PATH), entrySource);
   return dir;
 };
@@ -83,10 +85,7 @@ export const metrics = defineResourceProvider({
   });
 
   test("fails when built provider violates contract or dist/base/package.json is stale", async () => {
-    const dir = writeFixture(
-      "broken",
-      `export const broken = { kind: "wrong-kind", resourceTypes: {} };\n`,
-    );
+    const dir = writeFixture("broken", `export const broken = { kind: "wrong-kind", resourceTypes: {} };\n`);
     await expect(
       runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-broken", maybeConfiguredKind: Option.none() })),
     ).rejects.toThrow();
@@ -132,11 +131,11 @@ export const packageRegistry = defineResourceProvider({
 `,
     );
 
-    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-package-registry", maybeConfiguredKind: Option.none() }));
+    const manifest = await runFs(
+      inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-package-registry", maybeConfiguredKind: Option.none() }),
+    );
     expect(manifest.kind).toBe("package-registry");
-    expect(manifest.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([
-      { name: "package", module: "packages" },
-    ]);
+    expect(manifest.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([{ name: "package", module: "packages" }]);
 
     await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
     const published = await runFs(readPublishedResourceProviderManifest(dir));
@@ -212,7 +211,9 @@ export const backendHostWithDeployments = defineResourceProvider({
 `,
     );
 
-    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host", maybeConfiguredKind: Option.none() }));
+    const manifest = await runFs(
+      inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host", maybeConfiguredKind: Option.none() }),
+    );
     expect(manifest.kind).toBe("backend-host");
     expect(manifest.exportName).toBe("backendHostWithDeployments");
     expect(manifest.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([

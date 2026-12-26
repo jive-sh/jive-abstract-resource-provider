@@ -1,12 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { v } from "convex/values";
 import { Option, Result, Schema } from "effect";
-import {
-  isConvexValidator,
-  SerializedValidatorSchema,
-  serializePropertyValidators,
-  serializeValidator,
-} from "./serializer";
+import { isConvexValidator, SerializedValidatorSchema, serializePropertyValidators, serializeValidator } from "./serializer";
 
 describe("serializer", () => {
   test("serializes every standard Convex validator kind and validates with SerializedValidatorSchema", () => {
@@ -31,32 +26,33 @@ describe("serializer", () => {
     const decoded = Result.flatMap(serializeValidator(complex), Schema.decodeUnknownResult(SerializedValidatorSchema));
     expect(decoded).toEqual(
       Result.succeed({
-      type: "object",
-      value: {
-        id: { fieldType: { type: "id", tableName: "monitors" }, optional: false },
-        name: { fieldType: { type: "string" }, optional: false },
-        count: { fieldType: { type: "number" }, optional: false },
-        big: { fieldType: { type: "bigint" }, optional: false },
-        active: { fieldType: { type: "boolean" }, optional: false },
-        empty: { fieldType: { type: "null" }, optional: false },
-        raw: { fieldType: { type: "bytes" }, optional: false },
-        anything: { fieldType: { type: "any" }, optional: false },
-        tag: { fieldType: { type: "literal", value: "v1" }, optional: false },
-        note: { fieldType: { type: "string" }, optional: true },
-        items: { fieldType: { type: "array", value: { type: "string" } }, optional: false },
-        labels: {
-          fieldType: {
-            type: "record",
-            keys: { type: "string" },
-            values: {
-              fieldType: { type: "union", value: [{ type: "string" }, { type: "number" }] },
-              optional: false,
+        type: "object",
+        value: {
+          id: { fieldType: { type: "id", tableName: "monitors" }, optional: false },
+          name: { fieldType: { type: "string" }, optional: false },
+          count: { fieldType: { type: "number" }, optional: false },
+          big: { fieldType: { type: "bigint" }, optional: false },
+          active: { fieldType: { type: "boolean" }, optional: false },
+          empty: { fieldType: { type: "null" }, optional: false },
+          raw: { fieldType: { type: "bytes" }, optional: false },
+          anything: { fieldType: { type: "any" }, optional: false },
+          tag: { fieldType: { type: "literal", value: "v1" }, optional: false },
+          note: { fieldType: { type: "string" }, optional: true },
+          items: { fieldType: { type: "array", value: { type: "string" } }, optional: false },
+          labels: {
+            fieldType: {
+              type: "record",
+              keys: { type: "string" },
+              values: {
+                fieldType: { type: "union", value: [{ type: "string" }, { type: "number" }] },
+                optional: false,
+              },
             },
+            optional: false,
           },
-          optional: false,
         },
-      },
-    }));
+      }),
+    );
   });
 
   test("serializePropertyValidators preserves optional flags and rejects non-validators", () => {
@@ -114,7 +110,11 @@ describe("serializer", () => {
       value: validator("function", { fnType: "query", args: v.object({}), returns: v.null() }),
       json: { type: "function", fnType: "query", args: { type: "object", value: {} }, returns: { type: "null" } },
     },
-    { name: "of a type this package doesn't know", value: validator("function", { fnType: "future", args: v.any() }), json: { type: "function", args: { type: "any" } } },
+    {
+      name: "of a type this package doesn't know",
+      value: validator("function", { fnType: "future", args: v.any() }),
+      json: { type: "function", args: { type: "any" } },
+    },
   ])("a function validator $name keeps only what it says", ({ value, json }) => {
     expect(Result.map(serializeValidator(value), (serialized) => JSON.stringify(serialized))).toEqual(Result.succeed(JSON.stringify(json)));
   });

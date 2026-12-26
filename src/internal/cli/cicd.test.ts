@@ -196,7 +196,12 @@ describe("deploy", () => {
 
 test("dev writes package.schema.json, and says what it watches", async () => {
   const schema = join(provider, "package.schema.json");
-  const dev = Bun.spawn([process.execPath, withLibrary, "dev"], { cwd: provider, env: { PATH: "/usr/bin:/bin", HOME: scratch }, stdout: "ignore", stderr: "pipe" });
+  const dev = Bun.spawn([process.execPath, withLibrary, "dev"], {
+    cwd: provider,
+    env: { PATH: "/usr/bin:/bin", HOME: scratch },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
   try {
     while (!existsSync(schema)) await Bun.sleep(50);
   } finally {

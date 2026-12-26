@@ -58,7 +58,11 @@ const makeValidObservabilityProvider = () =>
         changes: v.object({ threshold: v.optional(v.number()) }),
         parent: v.object({ project: v.string() }),
         id: monitorId,
-        createdIn: { id: projectId, readId: ({ project }) => projectId.fromParts({ project }), write: (spec, { parts }) => ({ ...spec, project: parts.project }) },
+        createdIn: {
+          id: projectId,
+          readId: ({ project }) => projectId.fromParts({ project }),
+          write: (spec, { parts }) => ({ ...spec, project: parts.project }),
+        },
         listedIn: { id: projectId, readId: ({ project }) => projectId.fromParts({ project }), write: (_p, { parts }) => ({ project: parts.project }) },
         idAfterChanges: () => "unchanged",
         permissions: ["read", "write", "acknowledge"],
@@ -88,7 +92,8 @@ const extract = (entry: Readonly<Record<string, unknown>>, kind = "observability
 
 /** The JSON `jive.resourceProvider` holds for a manifest. */
 const published = Schema.encodeSync(ResourceProviderManifestSchema);
-const isDecodable = (json: unknown): boolean => Result.isSuccess(Schema.decodeUnknownResult(ResourceProviderManifestSchema, { onExcessProperty: "error" })(json));
+const isDecodable = (json: unknown): boolean =>
+  Result.isSuccess(Schema.decodeUnknownResult(ResourceProviderManifestSchema, { onExcessProperty: "error" })(json));
 
 describe("expectedKindForPackageName", () => {
   test.each([
@@ -167,7 +172,9 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
   test("is published with authorizeAt and idParts only where they are set, and read back the same", () => {
     const ownFormat: IdFormat<"name"> = { parseId: () => Option.none(), fromParts: () => Option.none() };
     const { project, monitor } = makeValidObservabilityProvider().resourceTypes;
-    const manifest = Result.getOrThrow(extract({ observability: { kind: "observability", resourceTypes: { project: { ...project, id: ownFormat }, monitor } } }));
+    const manifest = Result.getOrThrow(
+      extract({ observability: { kind: "observability", resourceTypes: { project: { ...project, id: ownFormat }, monitor } } }),
+    );
     const json = published(manifest);
     expect(json.resourceTypes.map((type) => "idParts" in type)).toEqual([false, true]);
     expect(json.resourceTypes.flatMap(({ operations }) => operations.map((operation) => "authorizeAt" in operation))).toEqual([true, false]);
@@ -199,7 +206,11 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
   const P = "resourceTypes.project";
 
   test.each([
-    { name: "a kind that isn't the package's", exported: { ...provider, kind: "billing" }, problems: ['provider.kind is "billing", but package "jive-resource-provider-observability" requires kind "observability"'] },
+    {
+      name: "a kind that isn't the package's",
+      exported: { ...provider, kind: "billing" },
+      problems: ['provider.kind is "billing", but package "jive-resource-provider-observability" requires kind "observability"'],
+    },
     {
       name: "a kind that is no kind",
       exported: { ...provider, kind: "Bad" },
@@ -208,17 +219,41 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
         'provider.kind is "Bad", but package "jive-resource-provider-observability" requires kind "observability"',
       ],
     },
-    { name: "no resource type", exported: { ...provider, resourceTypes: {} }, problems: ['provider "observability" must declare at least one resource type in resourceTypes'] },
-    { name: "a resource type that is no object", exported: { ...provider, resourceTypes: { project: "projects" } }, problems: [`${P} must be a ResourceTypeDefinition object`] },
+    {
+      name: "no resource type",
+      exported: { ...provider, resourceTypes: {} },
+      problems: ['provider "observability" must declare at least one resource type in resourceTypes'],
+    },
+    {
+      name: "a resource type that is no object",
+      exported: { ...provider, resourceTypes: { project: "projects" } },
+      problems: [`${P} must be a ResourceTypeDefinition object`],
+    },
     {
       name: "a module of two types",
       exported: { ...provider, resourceTypes: { project, monitor: { ...monitor, module: "projects" } } },
       problems: ['resourceTypes.monitor.module "projects" collides with resourceTypes.project.module'],
     },
-    { name: "a module that is no identifier", exported: withProject({ module: "not-one" }), problems: [`${P}.module ("not-one") must be a valid non-reserved JavaScript identifier`] },
-    { name: "a module that is a keyword", exported: withProject({ module: "package" }), problems: [`${P}.module ("package") must be a valid non-reserved JavaScript identifier`] },
-    { name: "a module that isn't text", exported: withProject({ module: 5 }), problems: [`${P}.module (5) must be a valid non-reserved JavaScript identifier`] },
-    { name: "the connection module", exported: withProject({ module: "connection" }), problems: [`${P}.module cannot be "connection", which is reserved by every connector`] },
+    {
+      name: "a module that is no identifier",
+      exported: withProject({ module: "not-one" }),
+      problems: [`${P}.module ("not-one") must be a valid non-reserved JavaScript identifier`],
+    },
+    {
+      name: "a module that is a keyword",
+      exported: withProject({ module: "package" }),
+      problems: [`${P}.module ("package") must be a valid non-reserved JavaScript identifier`],
+    },
+    {
+      name: "a module that isn't text",
+      exported: withProject({ module: 5 }),
+      problems: [`${P}.module (5) must be a valid non-reserved JavaScript identifier`],
+    },
+    {
+      name: "the connection module",
+      exported: withProject({ module: "connection" }),
+      problems: [`${P}.module cannot be "connection", which is reserved by every connector`],
+    },
     {
       name: "blank words",
       exported: withProject({ label: " ", description: 5 }),
@@ -282,8 +317,16 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
         `${P}.requires.remove must be a permission name`,
       ],
     },
-    { name: "operations that are none", exported: withProject({ operations: [] }), problems: [`${P}.operations must be a record of OperationDefinition objects`] },
-    { name: "an operation that is no object", exported: withProject({ operations: { ping: 5 } }), problems: [`${P}.operations.ping must be an OperationDefinition object`] },
+    {
+      name: "operations that are none",
+      exported: withProject({ operations: [] }),
+      problems: [`${P}.operations must be a record of OperationDefinition objects`],
+    },
+    {
+      name: "an operation that is no object",
+      exported: withProject({ operations: { ping: 5 } }),
+      problems: [`${P}.operations.ping must be an OperationDefinition object`],
+    },
     {
       name: "an operation named by a keyword",
       exported: withProject({ operations: { class: { ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read" } } }),
@@ -309,8 +352,16 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
       exported: withOperation({ args: { size: 5 }, returns: 5 }),
       problems: [`${P}.operations.ping.args.size is not a Convex validator`, `${P}.operations.ping.returns is not a Convex validator`],
     },
-    { name: "arguments that are no record", exported: withOperation({ args: 5 }), problems: [`${P}.operations.ping.args must be a record of Convex validators`] },
-    { name: "id arguments that are no list", exported: withOperation({ idArguments: "source" }), problems: [`${P}.operations.ping.idArguments must be an array`] },
+    {
+      name: "arguments that are no record",
+      exported: withOperation({ args: 5 }),
+      problems: [`${P}.operations.ping.args must be a record of Convex validators`],
+    },
+    {
+      name: "id arguments that are no list",
+      exported: withOperation({ idArguments: "source" }),
+      problems: [`${P}.operations.ping.idArguments must be an array`],
+    },
     {
       name: "id arguments that name nothing, twice, or no permission",
       exported: withOperation({
@@ -386,7 +437,14 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     });
 
     test("a segmentedId that names a part twice is refused", () => {
-      const twice = segmentedId({ parts: [{ name: "name", allowed: /^a$/ }, { name: "name", allowed: /^b$/ }], ignoresCase: false, reach: "name" });
+      const twice = segmentedId({
+        parts: [
+          { name: "name", allowed: /^a$/ },
+          { name: "name", allowed: /^b$/ },
+        ],
+        ignoresCase: false,
+        reach: "name",
+      });
       expect(refused(twice)).toContain(`${P}.id segmentedId declares duplicate part "name"`);
     });
 

@@ -29,9 +29,8 @@ export type ProviderConfig = Schema.Schema.Type<typeof ProviderConfigSchema>;
 const generatedFields = Struct.Record(GENERATED_PACKAGE_JSON_FIELDS, Schema.optionalKey(Schema.Never));
 
 /** What a resource provider's package.json sets as `jive.provider.kind`. */
-export const configuredKindOf = (packageJson: {
-  readonly jive: { readonly provider: Option.Option<ProviderConfig> };
-}): Option.Option<string> => Option.map(packageJson.jive.provider, ({ kind }) => kind);
+export const configuredKindOf = (packageJson: { readonly jive: { readonly provider: Option.Option<ProviderConfig> } }): Option.Option<string> =>
+  Option.map(packageJson.jive.provider, ({ kind }) => kind);
 
 const makeResourceProviderSchema = (library: typeof LibrarySchema) =>
   Schema.Struct({

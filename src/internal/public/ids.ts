@@ -46,7 +46,9 @@ export const getSegmentedIdMetadata = (format: IdFormat): Option.Option<Segmente
 export const isSafeId = ({ id, reach, parts }: ParsedId): boolean => {
   const safeText = (text: string): boolean => /^[\x21-\x7e]+$/.test(text) && !/[\\%*?#]/.test(text);
   const safeSegments = (text: string): boolean => text.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
-  return safeText(id) && safeSegments(id) && safeText(reach) && safeSegments(reach) && Object.values(parts).every((part) => safeText(part) && !part.includes("/"));
+  return (
+    safeText(id) && safeSegments(id) && safeText(reach) && safeSegments(reach) && Object.values(parts).every((part) => safeText(part) && !part.includes("/"))
+  );
 };
 
 /** Whether a pattern matches the whole text, whatever alternatives the pattern has. */

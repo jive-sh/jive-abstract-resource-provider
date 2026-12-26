@@ -69,14 +69,10 @@ function delegatingHook(hook: LibraryHook, description: string) {
 
 /** The six hooks Jive's reusable pipeline calls, by the names `CICD_API.md` gives them. */
 export const cicd = {
-  "get-config": makeCicdCommand(
-    "get-config",
-    "validate package.json as a resource provider, then print the validated jive config as JSON",
-    function* () {
-      yield* loadManifest();
-      yield* runLibraryHook("get-config");
-    },
-  ),
+  "get-config": makeCicdCommand("get-config", "validate package.json as a resource provider, then print the validated jive config as JSON", function* () {
+    yield* loadManifest();
+    yield* runLibraryHook("get-config");
+  }),
   build: makeCicdCommand(
     "build",
     "build the resource provider library, validate its provider contract, and write jive.resourceProvider into dist/base/package.json",

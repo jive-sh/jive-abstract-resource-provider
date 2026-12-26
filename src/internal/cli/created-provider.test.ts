@@ -40,7 +40,11 @@ async function readFiles(directory: string): Promise<ReadonlyArray<TemplateFile>
 
 /** Leaves what the build hook does in dist/base, without the npm install that jive-abstract-library's build ends in. */
 async function build() {
-  const { success, logs } = await Bun.build({ entrypoints: [join(provider, "src/index.ts")], target: "bun", outdir: resolve(provider, BUILT_ENTRY_PATH, "..") });
+  const { success, logs } = await Bun.build({
+    entrypoints: [join(provider, "src/index.ts")],
+    target: "bun",
+    outdir: resolve(provider, BUILT_ENTRY_PATH, ".."),
+  });
   if (!success) throw new Error(logs.join("\n"));
   await Bun.write(join(provider, BUILT_MANIFEST_PATH), JSON.stringify({ name: packageName, version: samplePackageJson.version }));
   await Effect.runPromise(
@@ -59,7 +63,8 @@ beforeAll(async () => {
   // As an install would leave it, with this checkout standing in for the installed abstract.
   const installed = join(packageRoot, "node_modules");
   mkdirSync(join(provider, "node_modules"));
-  for (const name of readdirSync(installed).filter((each) => each !== packageJson.name)) symlinkSync(join(installed, name), join(provider, "node_modules", name));
+  for (const name of readdirSync(installed).filter((each) => each !== packageJson.name))
+    symlinkSync(join(installed, name), join(provider, "node_modules", name));
   symlinkSync(packageRoot, join(provider, "node_modules", packageJson.name));
   expect(await run(["git", "init", "--quiet", "."])).toEqual({ exitCode: 0, output: "" });
   await build();

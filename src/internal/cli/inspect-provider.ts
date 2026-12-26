@@ -47,9 +47,7 @@ export const inspectBuiltProvider = (input: {
     const fs = yield* FileSystem.FileSystem;
     const entryPath = resolve(rootDir, BUILT_ENTRY_PATH);
     if (!(yield* fsOp(fs.exists(entryPath)))) {
-      return yield* Effect.fail(
-        `${BUILT_ENTRY_PATH} is missing: export your resource provider from src/index.ts and run \`bun run jive:cicd:build\` first`,
-      );
+      return yield* Effect.fail(`${BUILT_ENTRY_PATH} is missing: export your resource provider from src/index.ts and run \`bun run jive:cicd:build\` first`);
     }
 
     const extracted = extractResourceProviderManifest({ packageName, maybeConfiguredKind, entry: yield* loadEntryExports(entryPath) });

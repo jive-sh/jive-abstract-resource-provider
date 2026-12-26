@@ -220,11 +220,7 @@ export type ConnectionApi<Name extends ComponentName> = {
   offers: Query<Name, Infer<typeof noArguments>, Array<Infer<typeof offer>>>;
   status: Query<Name, { connection: Connection; organization: string }, Infer<typeof connectionStatus> | Infer<typeof missing>>;
   disconnect: Action<Name, Infer<typeof disconnectArguments>, Infer<typeof disconnected> | Infer<typeof refused> | Infer<typeof missing>>;
-  ofOrganization: Query<
-    Name,
-    { organization: string },
-    { status: "connected"; connection: Connection } | Infer<typeof missing> | Infer<typeof refused>
-  >;
+  ofOrganization: Query<Name, { organization: string }, { status: "connected"; connection: Connection } | Infer<typeof missing> | Infer<typeof refused>>;
   /** `resources`: the resource types the connection's sign-in requested, which are the only ones its functions serve. */
   forOrganization: Query<Name, { organization: string }, Array<Infer<typeof organizationConnection>>>;
   types: Query<Name, Infer<typeof noArguments>, Array<{ provider: string; type: string; permissions: Array<string> }>>;

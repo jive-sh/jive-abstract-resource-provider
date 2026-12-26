@@ -132,8 +132,7 @@ export const ensuredOf = <Resource extends Shape>(resource: Resource) =>
     refused,
   );
 
-export const listedOf = <Resource extends Shape>(resource: Resource) =>
-  v.object({ status: v.literal("listed"), resources: v.array(resource) });
+export const listedOf = <Resource extends Shape>(resource: Resource) => v.object({ status: v.literal("listed"), resources: v.array(resource) });
 
 /**
  * What the functions of a connector's `connection` module take and answer beside the shapes above. `ConnectionApi` reads its
