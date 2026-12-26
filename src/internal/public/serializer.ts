@@ -1,5 +1,5 @@
 import type { ObjectFieldType, RecordKeyValidatorJSON, ValidatorJSON } from "convex/values";
-import { Result, Schema } from "effect";
+import { Option, Predicate, Record, Result, Schema } from "effect";
 
 /**
  * Serializes Convex runtime validators (constructed with `v.*`) into Convex's canonical JSON shape (`ValidatorJSON`),
@@ -11,28 +11,41 @@ import { Result, Schema } from "effect";
 export type SerializedValidator = ValidatorJSON;
 export type SerializedObjectField = ObjectFieldType;
 
-const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
 /** Checks whether an unknown value is a Convex validator object. */
-export const isConvexValidator = (value: unknown): value is Readonly<Record<string, unknown>> & {
+export const isConvexValidator = (
+  value: unknown,
+): value is Readonly<Record<string, unknown>> & {
   readonly isConvexValidator: true;
   readonly kind: string;
   readonly isOptional: "required" | "optional";
 } =>
-  isRecord(value)
-  && value["isConvexValidator"] === true
-  && typeof value["kind"] === "string"
-  && (value["isOptional"] === "required" || value["isOptional"] === "optional");
+  Predicate.isObject(value) &&
+  value["isConvexValidator"] === true &&
+  typeof value["kind"] === "string" &&
+  (value["isOptional"] === "required" || value["isOptional"] === "optional");
 
-const serializeLiteralValue = (value: unknown, path: string): Result.Result<string | number | boolean | null, string> => {
-  if (value === null || typeof value === "string" || typeof value === "boolean") {
-    return Result.succeed(value);
-  }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return Result.succeed(value);
-  }
-  return Result.fail(`${path} literal validator holds a non-JSON value (${typeof value})`);
+/** The values a literal validator can hold that JSON can too: Convex allows a bigint as well, and never null. */
+const LiteralValue = Schema.Union([Schema.String, Schema.Finite, Schema.Boolean]);
+const isLiteralValue = Schema.is(LiteralValue);
+
+const FunctionTypeSchema = Schema.Literals(["query", "mutation", "action"]);
+
+const serializeId = (value: Readonly<Record<string, unknown>>, path: string): Result.Result<{ type: "id"; tableName: string }, string> => {
+  const tableName = value["tableName"];
+  if (typeof tableName !== "string" || tableName.length === 0) return Result.fail(`${path} id validator has no tableName`);
+  return Result.succeed({ type: "id", tableName });
+};
+
+/** Serializes each member of a union, up to the first that can't be. */
+const serializeMembers = <Serialized>(
+  value: Readonly<Record<string, unknown>>,
+  path: string,
+  serializeMember: (member: unknown, memberPath: string) => Result.Result<Serialized, string>,
+): Result.Result<{ type: "union"; value: Array<Serialized> }, string> => {
+  const rawMembers: unknown = value["members"];
+  if (!Array.isArray(rawMembers)) return Result.fail(`${path} union validator has no members array`);
+  const members = Result.all(rawMembers.map((member: unknown, index) => serializeMember(member, `${path}.members[${index}]`)));
+  return Result.map(members, (serialized) => ({ type: "union", value: serialized }));
 };
 
 const serializeRecordKey = (value: unknown, path: string): Result.Result<RecordKeyValidatorJSON, string> => {
@@ -41,22 +54,10 @@ const serializeRecordKey = (value: unknown, path: string): Result.Result<RecordK
   switch (value.kind) {
     case "string":
       return Result.succeed({ type: "string" });
-    case "id": {
-      const tableName = value["tableName"];
-      if (typeof tableName !== "string" || tableName.length === 0) return Result.fail(`${path} id validator has no tableName`);
-      return Result.succeed({ type: "id", tableName });
-    }
-    case "union": {
-      const rawMembers = value["members"];
-      if (!Array.isArray(rawMembers)) return Result.fail(`${path} union validator has no members array`);
-      const members: Array<RecordKeyValidatorJSON> = [];
-      for (const [index, member] of rawMembers.entries()) {
-        const serialized = serializeRecordKey(member, `${path}.members[${index}]`);
-        if (Result.isFailure(serialized)) return serialized;
-        members.push(serialized.success);
-      }
-      return Result.succeed({ type: "union", value: members });
-    }
+    case "id":
+      return serializeId(value, path);
+    case "union":
+      return serializeMembers(value, path, serializeRecordKey);
     default:
       return Result.fail(`${path} has unsupported record key validator kind "${value.kind}"`);
   }
@@ -83,14 +84,13 @@ export const serializeValidator = (value: unknown, path = "validator"): Result.R
     case "any":
       return Result.succeed({ type: "any" });
     case "literal": {
-      const literal = serializeLiteralValue(value["value"], path);
-      return Result.map(literal, (jsonValue) => ({ type: "literal", value: jsonValue }));
+      const literal = value["value"];
+      return isLiteralValue(literal)
+        ? Result.succeed({ type: "literal", value: literal })
+        : Result.fail(`${path} literal validator holds a non-JSON value (${typeof literal})`);
     }
-    case "id": {
-      const tableName = value["tableName"];
-      if (typeof tableName !== "string" || tableName.length === 0) return Result.fail(`${path} id validator has no tableName`);
-      return Result.succeed({ type: "id", tableName });
-    }
+    case "id":
+      return serializeId(value, path);
     case "array": {
       const element = serializeValidator(value["element"], `${path}.element`);
       return Result.map(element, (serialized) => ({ type: "array", value: serialized }));
@@ -110,36 +110,24 @@ export const serializeValidator = (value: unknown, path = "validator"): Result.R
     }
     case "object": {
       const rawFields = value["fields"];
-      if (!isRecord(rawFields)) return Result.fail(`${path} object validator has no fields record`);
+      if (!Predicate.isObject(rawFields)) return Result.fail(`${path} object validator has no fields record`);
       const fields = serializePropertyValidators(rawFields, path);
       return Result.map(fields, (serialized) => ({ type: "object", value: serialized }));
     }
-    case "union": {
-      const rawMembers = value["members"];
-      if (!Array.isArray(rawMembers)) return Result.fail(`${path} union validator has no members array`);
-      const members: Array<SerializedValidator> = [];
-      for (const [index, member] of rawMembers.entries()) {
-        if (!isConvexValidator(member)) return Result.fail(`${path}.members[${index}] is not a Convex validator`);
-        if (member.isOptional === "optional") return Result.fail(`${path}.members[${index}] union member cannot be optional`);
-        const serialized = serializeValidator(member, `${path}.members[${index}]`);
-        if (Result.isFailure(serialized)) return serialized;
-        members.push(serialized.success);
-      }
-      return Result.succeed({ type: "union", value: members });
-    }
+    case "union":
+      return serializeMembers(value, path, (member, memberPath) =>
+        isConvexValidator(member) && member.isOptional === "optional"
+          ? Result.fail(`${memberPath} union member cannot be optional`)
+          : serializeValidator(member, memberPath),
+      );
     case "function": {
-      const fnType = value["fnType"];
-      const args = value["args"] !== undefined ? serializeValidator(value["args"], `${path}.args`) : undefined;
-      if (args !== undefined && Result.isFailure(args)) return args;
-      const returns = value["returns"] !== undefined ? serializeValidator(value["returns"], `${path}.returns`) : undefined;
-      if (returns !== undefined && Result.isFailure(returns)) return returns;
-      const out: Extract<SerializedValidator, { type: "function" }> = {
+      const part = (name: "args" | "returns") =>
+        Result.transposeMapOption(Option.fromUndefinedOr(value[name]), (validator) => serializeValidator(validator, `${path}.${name}`));
+      return Result.map(Result.all({ args: part("args"), returns: part("returns") }), ({ args, returns }) => ({
         type: "function",
-        ...(fnType === "query" || fnType === "mutation" || fnType === "action" ? { fnType } : {}),
-        ...(args !== undefined ? { args: args.success } : {}),
-        ...(returns !== undefined ? { returns: returns.success } : {}),
-      };
-      return Result.succeed(out);
+        ...Option.match(Option.liftPredicate(value["fnType"], Schema.is(FunctionTypeSchema)), { onNone: () => ({}), onSome: (fnType) => ({ fnType }) }),
+        ...Record.getSomes({ args, returns }),
+      }));
     }
     default:
       return Result.fail(`${path} has unsupported Convex validator kind "${value.kind}"`);
@@ -160,23 +148,21 @@ export const serializeObjectField = (value: unknown, path: string): Result.Resul
 export const serializePropertyValidators = (
   fields: Readonly<Record<string, unknown>>,
   path: string,
-): Result.Result<Record<string, SerializedObjectField>, string> => {
-  const result: Record<string, SerializedObjectField> = {};
-  for (const [name, validator] of Object.entries(fields)) {
-    const serialized = serializeObjectField(validator, `${path}.${name}`);
-    if (Result.isFailure(serialized)) return Result.fail(serialized.failure);
-    result[name] = serialized.success;
-  }
-  return Result.succeed(result);
-};
+): Result.Result<Record<string, SerializedObjectField>, string> =>
+  Result.map(
+    Result.all(
+      Object.entries(fields).map(([name, validator]) => Result.map(serializeObjectField(validator, `${path}.${name}`), (field) => [name, field] as const)),
+    ),
+    (entries) => Object.fromEntries(entries),
+  );
 
 const SerializedRecordKeySchema: Schema.Codec<RecordKeyValidatorJSON> = Schema.suspend(() =>
   Schema.Union([
     Schema.Struct({ type: Schema.Literal("string") }),
     Schema.Struct({ type: Schema.Literal("id"), tableName: Schema.NonEmptyString }),
-    Schema.Struct({ type: Schema.Literal("union"), value: Schema.Array(SerializedRecordKeySchema) }),
+    Schema.Struct({ type: Schema.Literal("union"), value: Schema.mutable(Schema.Array(SerializedRecordKeySchema)) }),
   ]),
-) as unknown as Schema.Codec<RecordKeyValidatorJSON>;
+);
 
 /** Runtime Effect Schema matching Convex's `ValidatorJSON`, for decoding `jive.resourceProvider` manifests. */
 export const SerializedValidatorSchema: Schema.Codec<SerializedValidator> = Schema.suspend(() =>
@@ -189,7 +175,7 @@ export const SerializedValidatorSchema: Schema.Codec<SerializedValidator> = Sche
     Schema.Struct({ type: Schema.Literal("string") }),
     Schema.Struct({ type: Schema.Literal("bytes") }),
     Schema.Struct({ type: Schema.Literal("any") }),
-    Schema.Struct({ type: Schema.Literal("literal"), value: Schema.Unknown }),
+    Schema.Struct({ type: Schema.Literal("literal"), value: LiteralValue }),
     Schema.Struct({ type: Schema.Literal("id"), tableName: Schema.NonEmptyString }),
     Schema.Struct({ type: Schema.Literal("array"), value: SerializedValidatorSchema }),
     Schema.Struct({
@@ -198,18 +184,18 @@ export const SerializedValidatorSchema: Schema.Codec<SerializedValidator> = Sche
       values: Schema.Struct({ fieldType: SerializedValidatorSchema, optional: Schema.Literal(false) }),
     }),
     Schema.Struct({ type: Schema.Literal("object"), value: Schema.Record(Schema.String, SerializedObjectFieldSchema) }),
-    Schema.Struct({ type: Schema.Literal("union"), value: Schema.Array(SerializedValidatorSchema) }),
+    Schema.Struct({ type: Schema.Literal("union"), value: Schema.mutable(Schema.Array(SerializedValidatorSchema)) }),
     Schema.Struct({
       type: Schema.Literal("function"),
-      fnType: Schema.optionalKey(Schema.Literals(["query", "mutation", "action"])),
+      fnType: Schema.optionalKey(FunctionTypeSchema),
       args: Schema.optionalKey(SerializedValidatorSchema),
       returns: Schema.optionalKey(SerializedValidatorSchema),
     }),
   ]),
-) as unknown as Schema.Codec<SerializedValidator>;
+);
 
 /** Runtime Effect Schema matching Convex's `ObjectFieldType` (`{ fieldType, optional }`). */
 export const SerializedObjectFieldSchema: Schema.Codec<SerializedObjectField> = Schema.Struct({
   fieldType: SerializedValidatorSchema,
   optional: Schema.Boolean,
-}) as unknown as Schema.Codec<SerializedObjectField>;
+});

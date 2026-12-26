@@ -7,8 +7,8 @@
  */
 
 export {
+  getSegmentedIdMetadata,
   isSafeId,
-  readSegmentedIdMetadata,
   segmentedId,
   type IdFormat,
   type IdPart,
@@ -20,7 +20,9 @@ export {
   defineProvider,
   defineResourceProvider,
   defineResourceType,
-  resourceTypeNamed,
+  getResourceType,
+  OPERATION_DEFAULTS,
+  type ComponentName,
   type ConnectionApi,
   type ConnectorComponentApi,
   type OperationArgs,

@@ -19,7 +19,7 @@ jive create resource provider --kind observability
 
 `jive create resource provider` renders `src/template/` into `packages/jive-resource-provider-<kind>` with the six
 `jive:cicd:*` scripts pointing at `jive-resource-provider`, a starter `defineResourceProvider` definition, and unit
-tests.
+tests. The new package passes its own audit.
 
 ## Public TypeScript API
 
@@ -27,9 +27,9 @@ The main entry (`src/index.ts`) is pure TypeScript + Convex validators + Effect 
 imports, so Convex components (`jive-connector-<system>`), `jive-abstract-connector`, and browser apps (`@jive-sh/app`)
 can import it directly.
 
-- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `resourceTypeNamed`
-- **ID formats**: `segmentedId`, `isSafeId`, `readSegmentedIdMetadata`, and types `IdFormat`, `IdPart`, `ParsedId`, `SegmentedIdMetadata`
-- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `OperationDefinition`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `TypesOf`, `ResourceTypeRef`
+- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `getResourceType`
+- **ID formats**: `segmentedId`, `isSafeId`, `getSegmentedIdMetadata`, and types `IdFormat`, `IdPart`, `ParsedId`, `SegmentedIdMetadata`
+- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `OperationDefinition`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
 - **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `offer`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
 - **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `IdentifierSchema`, `ResourceTypeNameSchema`, `isValidResourceTypeName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
 
@@ -38,7 +38,9 @@ import { v } from "convex/values";
 import {
   defineResourceProvider,
   defineResourceType,
+  OPERATION_DEFAULTS,
   segmentedId,
+  type ComponentName,
   type ProviderComponentApi,
 } from "jive-abstract-resource-provider";
 
@@ -65,21 +67,39 @@ export const observability = defineResourceProvider({
       id: monitorId,
       createdIn: {
         id: monitorId,
-        read: monitorId.ofParts,
-        write: (_spec, { parts }) => ({ project: parts["project"]!, name: parts["name"]! }),
+        readId: monitorId.fromParts,
+        write: (_spec, { parts }) => ({ project: parts.project, name: parts.name }),
       },
-      listedIn: { id: null, read: () => "everything", write: (parent) => parent },
-      idAfter: () => "unchanged",
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
       permissions: ["read", "write"],
       requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
-      operations: {},
+      operations: {
+        mute: { ...OPERATION_DEFAULTS, args: { until: v.number() }, returns: v.object({ status: v.literal("muted") }), requires: "write" },
+      },
     }),
   },
 });
 
-export type ObservabilityComponentApi<Name extends string | undefined = string | undefined> =
-  ProviderComponentApi<typeof observability, Name>;
+export type ObservabilityComponentApi<Name extends ComponentName = ComponentName> = ProviderComponentApi<typeof observability, Name>;
 ```
+
+**What may be absent is an [`Option`](https://effect.website/docs/data-types/option/)**, never `null` or `undefined`:
+
+| Function | Answers |
+| --- | --- |
+| `IdFormat`'s `parseId` and `fromParts` | The parsed id, or none: a refusal, since the system allows no such name |
+| `createdIn.readId` | The id `create` is decided on, or none when the spec names no such place. `() => Option.none()` for a type no connector creates |
+| `listedIn` | `"everything"`, or an `id`, `readId` and `write` like `createdIn`'s, whose `readId` answers none when the parent names no such place |
+| `idAfterChanges` | `"unchanged"`, or the id the changes give the resource, or none when the system allows no such id. None refuses the update, so a rename answers `fromParts` as it is, never `"unchanged"` for a name it couldn't read |
+| `getResourceType`, `getSegmentedIdMetadata` | What was asked for, or none |
+
+`write` and `idAfterChanges` get the parts of the ids by name (`parts.project`), typed from the formats in `id`, so a part the
+format doesn't have fails to compile.
+
+What a connector's functions take and answer crosses Convex, which carries `null` and missing fields and loses an
+`Option`. So validators keep `v.null()` and `v.optional(…)`, and the types read from them say so. Code turns such a field into
+an `Option` where it reads it: `Option.fromUndefinedOr(changes.name)`.
 
 ## Package manifest rules
 
@@ -97,12 +117,31 @@ Extending packages wire their scripts to `jive-resource-provider`:
 
 - `jive-resource-provider cicd get-config`: validates `package.json` against the resource-provider schema and delegates to `jive-library cicd get-config`.
 - `jive-resource-provider cicd build`: validates `package.json` and `jive.library.copy`, runs `jive-library cicd build`, loads `dist/base/dist/index.js`, runs full contract validation, writes `jive.resourceProvider` into `dist/base/package.json`, and refreshes `package.schema.json`. If validation fails, `dist/base` is removed and the build exits nonzero.
-- `jive-resource-provider cicd audit`: validates `package.json`, runs `tsc --noEmit -p tsconfig.json` and `bun test` (when `*.test.ts` files exist in `src/` or `test/`), re-validates the built provider contract, and verifies `dist/base/package.json`'s `jive.resourceProvider` matches the built export.
+- `jive-resource-provider cicd audit`: validates `package.json`, runs [jive-abstract-library's audit](#what-the-audit-needs), re-validates the built provider contract, and verifies `dist/base/package.json`'s `jive.resourceProvider` matches the built export.
 - `jive-resource-provider cicd deploy-plan`: delegates to `jive-library cicd deploy-plan`.
 - `jive-resource-provider cicd upload-artifacts`: delegates to `jive-library cicd upload-artifacts`.
 - `jive-resource-provider cicd deploy`: verifies `jive.resourceProvider` in `dist/base/package.json` and delegates to `jive-library cicd deploy`.
 - `jive-resource-provider validate`: validates the source manifest, built provider export, and `dist/base/package.json`'s `jive.resourceProvider` block.
 - `jive-resource-provider dev`: watches the package and keeps `package.schema.json` up to date while editing.
+
+Every hook runs the `jive-library` of the `jive-abstract-library` this package depends on, found from this package's own
+folder, whatever version the provider installs and whatever is on `PATH`. So every provider is checked by the same rules, and a
+provider needs no dependency on `jive-abstract-library`.
+
+### What the audit needs
+
+[jive-abstract-library's audit](https://github.com/jive-sh/jive-abstract-library#the-six-hooks) type-checks the provider, runs
+its tests, runs the [lint](https://github.com/jive-sh/jive-abstract-library#the-shared-lint-and-format-settings) that bans
+`null`, `undefined` and every optional form, and checks the formatting. It needs:
+
+- **a `tsconfig.json` that extends this package's**, `{ "extends": "jive-abstract-resource-provider/tsconfig.json" }`: the strict
+  settings of jive-abstract-library, which a provider can't always reach by itself. One with code outside `src` names every
+  folder: `"include": ["src", "test", "client"]`. In a Bun workspace, which installs packages as links, it also sets
+  `"compilerOptions": { "preserveSymlinks": false }`.
+- **code formatted with the library's settings.** The audit names each file that isn't, and prints the command that formats
+  them.
+
+The template is set up this way.
 
 ## Contract validation
 
@@ -111,9 +150,9 @@ Both `build` and `audit` load the built main entry and fail on any violation of:
 1. **Single export (or unique strict-superset variant)**: `src/index.ts` must export at least one `ResourceProviderDefinition`, and every exported `ResourceProviderDefinition` must pass full contract validation under a valid non-reserved JavaScript identifier and match the package's required `kind`. Packages normally export one provider; multiple exports are allowed only when one unique strict-superset export's `resourceTypes` keys strictly include every other export's keys and all overlapping serialized `resourceTypes` match identically (for example, a base `backendHost` `{ server }` alongside `backendHostWithDeployments` `{ server, deployment }`), in which case `jive.resourceProvider` is emitted from that superset export. Disjoint exports, identical-key duplicates, conflicting overlapping definitions, and differing `kind` values fail validation.
 2. **Name and kind alignment**: `provider.kind` must be lowercase kebab-case and match the package name (`jive-resource-provider-<kind>` or org-scoped name / `jive.provider.kind`).
 3. **Valid resource type names and unique modules**: every `resourceTypes` key must match JavaScript property-key identifier syntax (`^[A-Za-z_$][A-Za-z0-9_$]*$`) and cannot be an Object prototype property name (`__proto__`, `constructor`, `prototype`); JavaScript reserved words such as `"package"` are allowed as resource type keys because they are object properties, not JS bindings. Every resource type's `module` and every custom operation name must still be a valid non-reserved JavaScript identifier, and `module` must be unique and not `"connection"`.
-4. **No CRUD or reserved-argument collisions**: no `operations` key may collide with `create`, `get`, `list`, `update`, or `remove`, and no operation argument may collide with reserved call arguments (`id`, `parts`, `connection`, `caller`, `token`, `ctx`, `immutableIds`, `changes`, `parent`, or `spec` unless `authorizeAt: "createdIn"`).
+4. **No CRUD or reserved-argument collisions**: no `operations` key may collide with `create`, `get`, `list`, `update`, or `remove`, and no operation argument may collide with reserved call arguments (`id`, `parts`, `connection`, `caller`, `token`, `ctx`, `immutableIds`, `changes`, `parent`, or `spec` unless `authorizeOn: "createdIn"`). Every operation says what its `id` names in `authorizeOn` and which arguments are ids in `idArguments`, which `OPERATION_DEFAULTS` sets to a resource and none.
 5. **Permission completeness**: every permission named in CRUD `requires`, operation `requires`, and operation `idArguments` must exist in the target resource type's `permissions`.
-6. **ID safety and round-tripping**: `id` (and distinct `createdIn.id` / `listedIn.id` formats) must reject unsafe characters (`*`, `..`, `.`, `?`, `#`, `%`, `\`, whitespace, control characters, non-ASCII, empty segments) and round-trip `ofParts` and `parse` cleanly under `isSafeId`.
+6. **ID safety and round-tripping**: `id` (and distinct `createdIn.id` / `listedIn.id` formats) must reject unsafe characters (`*`, `..`, `.`, `?`, `#`, `%`, `\`, whitespace, control characters, non-ASCII, empty segments) and round-trip `fromParts` and `parseId` cleanly under `isSafeId`.
 
 ## Published `jive.resourceProvider` manifest
 
@@ -145,7 +184,15 @@ During `jive-resource-provider cicd build`, the CLI writes a serialized `jive.re
           "changes": { "type": "object", "value": {} },
           "parent": { "type": "object", "value": {} },
           "idParts": ["project", "name"],
-          "operations": []
+          "operations": [
+            {
+              "name": "mute",
+              "requires": "write",
+              "idArguments": [],
+              "args": { "until": { "fieldType": { "type": "number" }, "optional": false } },
+              "returns": { "type": "object", "value": { "...": "..." } }
+            }
+          ]
         }
       ]
     }
@@ -154,15 +201,25 @@ During `jive-resource-provider cicd build`, the CLI writes a serialized `jive.re
 ```
 
 Consumers such as `@jive-sh/jive`, `jive-abstract-organization`, and `@jive-sh/app` can decode this block directly with
-`ResourceProviderManifestSchema` from published npm metadata without executing package code.
+`ResourceProviderManifestSchema` from published npm metadata without executing package code. Two keys are there only when they
+are set: `idParts` on a type whose id is a `segmentedId`, and `authorizeAt: "createdIn"` on an operation whose `authorizeOn` is
+`"createdIn"`. Decoded, each is an `Option`. `validateResourceProvider` and `extractResourceProviderManifest` answer the decoded
+form, which `Schema.encodeSync(ResourceProviderManifestSchema)` turns into the published JSON.
 
 ## Developing
 
 ```sh
 bun install
-bun run jive:cicd:audit   # typecheck and run unit tests (including src/template/)
+bun run jive:cicd:audit   # type check, tests, lint and format check, src/template/ included
 bun run jive:cicd:build   # build library, compile jive-resource-provider binary, and compile src/template/ into dist/base/template/
 ```
+
+The package has itself as a dev dependency (`file:.`, a link to this folder), and a `main` that names its source, so that the
+sample provider in `src/template/` finds it by name as an installed provider would. The build writes a `main` of its own.
+
+`src/internal/cli/created-provider.test.ts` creates a provider from `src/template/` and runs the real audit in it.
+`src/internal/cli/cicd.test.ts` runs every hook with a script in place of `jive-library`.
+A new version of this package changes the sample's `package.json` too, which names it; a test compares them.
 
 Run tests and builds on a local machine with `HOME` set to a scratch folder inside the package (`.scratch/` is
 gitignored).

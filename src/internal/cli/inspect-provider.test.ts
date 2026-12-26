@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, FileSystem, pipe } from "effect";
+import { Effect, FileSystem, Formatter, Option, pipe } from "effect";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -26,7 +26,7 @@ const runFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
 const writeFixture = (name: string, entrySource: string): string => {
   const dir = join(SCRATCH_ROOT, name);
   mkdirSync(join(dir, BUILT_BASE_DIR, "dist"), { recursive: true });
-  writeFileSync(join(dir, BUILT_MANIFEST_PATH), `${JSON.stringify({ name: `jive-resource-provider-${name}`, version: "0.1.0", files: ["dist", "src"] }, null, 2)}\n`);
+  writeFileSync(join(dir, BUILT_MANIFEST_PATH), `${Formatter.formatJson({ name: `jive-resource-provider-${name}`, version: "0.1.0", files: ["dist", "src"] }, { space: 2 })}\n`);
   writeFileSync(join(dir, BUILT_ENTRY_PATH), entrySource);
   return dir;
 };
@@ -37,7 +37,7 @@ describe("inspect-provider", () => {
     const dir = writeFixture(
       "metrics",
       `import { v } from "convex/values";
-import { defineResourceProvider, defineResourceType, segmentedId } from ${JSON.stringify(publicIndexUrl)};
+import { OPERATION_DEFAULTS, defineResourceProvider, defineResourceType, segmentedId } from ${JSON.stringify(publicIndexUrl)};
 
 const seriesId = segmentedId({
   parts: [{ name: "series", allowed: /^[a-z0-9-]+$/ }],
@@ -57,13 +57,13 @@ export const metrics = defineResourceProvider({
       changes: v.object({}),
       parent: v.object({}),
       id: seriesId,
-      createdIn: { id: seriesId, read: seriesId.ofParts, write: (_s, { parts }) => ({ series: parts.series }) },
-      listedIn: { id: null, read: () => "everything", write: (p) => p },
-      idAfter: () => "unchanged",
+      createdIn: { id: seriesId, readId: seriesId.fromParts, write: (_s, { parts }) => ({ series: parts.series }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
       permissions: ["read", "write"],
       requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
       operations: {
-        query: { args: { from: v.number(), to: v.number() }, returns: v.array(v.number()), requires: "read" },
+        query: { ...OPERATION_DEFAULTS, args: { from: v.number(), to: v.number() }, returns: v.array(v.number()), requires: "read" },
       },
     }),
   },
@@ -71,10 +71,10 @@ export const metrics = defineResourceProvider({
 `,
     );
 
-    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-metrics" }));
+    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-metrics", maybeConfiguredKind: Option.none() }));
     expect(manifest.kind).toBe("metrics");
     expect(manifest.exportName).toBe("metrics");
-    expect(manifest.resourceTypes[0]!.operations[0]!.name).toBe("query");
+    expect(manifest.resourceTypes.map(({ operations }) => operations.map(({ name }) => name))).toEqual([["query"]]);
 
     await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
     const published = await runFs(readPublishedResourceProviderManifest(dir));
@@ -88,7 +88,7 @@ export const metrics = defineResourceProvider({
       `export const broken = { kind: "wrong-kind", resourceTypes: {} };\n`,
     );
     await expect(
-      runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-broken" })),
+      runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-broken", maybeConfiguredKind: Option.none() })),
     ).rejects.toThrow();
   });
 
@@ -120,9 +120,9 @@ export const packageRegistry = defineResourceProvider({
       changes: v.object({}),
       parent: v.object({}),
       id: packageId,
-      createdIn: { id: packageId, read: packageId.ofParts, write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }) },
-      listedIn: { id: null, read: () => "everything", write: (p) => p },
-      idAfter: () => "unchanged",
+      createdIn: { id: packageId, readId: packageId.fromParts, write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
       permissions: ["read", "publish"],
       requires: { create: "publish", get: "read", list: "read", update: "publish", remove: "publish" },
       operations: {},
@@ -132,7 +132,7 @@ export const packageRegistry = defineResourceProvider({
 `,
     );
 
-    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-package-registry" }));
+    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-package-registry", maybeConfiguredKind: Option.none() }));
     expect(manifest.kind).toBe("package-registry");
     expect(manifest.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([
       { name: "package", module: "packages" },
@@ -175,9 +175,9 @@ const server = defineResourceType({
   changes: v.object({}),
   parent: v.object({}),
   id: serverId,
-  createdIn: { id: serverId, read: serverId.ofParts, write: (_s, { parts }) => ({ server: parts.server }) },
-  listedIn: { id: null, read: () => "everything", write: (p) => p },
-  idAfter: () => "unchanged",
+  createdIn: { id: serverId, readId: serverId.fromParts, write: (_s, { parts }) => ({ server: parts.server }) },
+  listedIn: "everything",
+  idAfterChanges: () => "unchanged",
   permissions: ["read", "write"],
   requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
   operations: {},
@@ -192,9 +192,9 @@ const deployment = defineResourceType({
   changes: v.object({}),
   parent: v.object({ server: v.string() }),
   id: deploymentId,
-  createdIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (spec, { parts }) => ({ ...spec, server: parts.server }) },
-  listedIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (_p, { parts }) => ({ server: parts.server }) },
-  idAfter: () => "unchanged",
+  createdIn: { id: serverId, readId: ({ server }) => serverId.fromParts({ server }), write: (spec, { parts }) => ({ ...spec, server: parts.server }) },
+  listedIn: { id: serverId, readId: ({ server }) => serverId.fromParts({ server }), write: (_p, { parts }) => ({ server: parts.server }) },
+  idAfterChanges: () => "unchanged",
   permissions: ["read", "deploy"],
   requires: { create: "deploy", get: "read", list: "read", update: "deploy", remove: "deploy" },
   operations: {},
@@ -212,7 +212,7 @@ export const backendHostWithDeployments = defineResourceProvider({
 `,
     );
 
-    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host" }));
+    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host", maybeConfiguredKind: Option.none() }));
     expect(manifest.kind).toBe("backend-host");
     expect(manifest.exportName).toBe("backendHostWithDeployments");
     expect(manifest.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([
@@ -257,9 +257,9 @@ const makeServer = (label) => defineResourceType({
   changes: v.object({}),
   parent: v.object({}),
   id: serverId,
-  createdIn: { id: serverId, read: serverId.ofParts, write: (_s, { parts }) => ({ server: parts.server }) },
-  listedIn: { id: null, read: () => "everything", write: (p) => p },
-  idAfter: () => "unchanged",
+  createdIn: { id: serverId, readId: serverId.fromParts, write: (_s, { parts }) => ({ server: parts.server }) },
+  listedIn: "everything",
+  idAfterChanges: () => "unchanged",
   permissions: ["read", "write"],
   requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
   operations: {},
@@ -274,9 +274,9 @@ const deployment = defineResourceType({
   changes: v.object({}),
   parent: v.object({ server: v.string() }),
   id: deploymentId,
-  createdIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (spec, { parts }) => ({ ...spec, server: parts.server }) },
-  listedIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (_p, { parts }) => ({ server: parts.server }) },
-  idAfter: () => "unchanged",
+  createdIn: { id: serverId, readId: ({ server }) => serverId.fromParts({ server }), write: (spec, { parts }) => ({ ...spec, server: parts.server }) },
+  listedIn: { id: serverId, readId: ({ server }) => serverId.fromParts({ server }), write: (_p, { parts }) => ({ server: parts.server }) },
+  idAfterChanges: () => "unchanged",
   permissions: ["read", "deploy"],
   requires: { create: "deploy", get: "read", list: "read", update: "deploy", remove: "deploy" },
   operations: {},
@@ -295,7 +295,7 @@ export const backendHostWithDeployments = defineResourceProvider({
     );
 
     await expect(
-      runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host-conflict" })),
+      runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host-conflict", maybeConfiguredKind: Option.none() })),
     ).rejects.toThrow("conflicts with superset export");
   });
 });

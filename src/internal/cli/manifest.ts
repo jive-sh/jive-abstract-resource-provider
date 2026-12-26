@@ -1,4 +1,4 @@
-import { Effect, Option, Result, Schema } from "effect";
+import { Effect, Option, Record, Result, Schema, Struct } from "effect";
 import {
   discoverLibrarySchema,
   GENERATED_PACKAGE_JSON_FIELDS,
@@ -7,11 +7,7 @@ import {
   packageRootDir,
   type PackageJsonSchemaGenerator,
 } from "jive-abstract-library";
-import {
-  expectedKindForPackageName,
-  KindSchema,
-  RESOURCE_PROVIDER_MANIFEST_KEY,
-} from "../public/resource-provider-manifest";
+import { expectedKindForPackageName, KindSchema, RESOURCE_PROVIDER_MANIFEST_KEY } from "../public/resource-provider-manifest";
 
 /**
  * The shape of a resource provider package's source `package.json`: everything a library built by
@@ -25,39 +21,36 @@ import {
 export const ProviderConfigSchema = Schema.Struct({
   kind: KindSchema,
 }).annotate({
-  description: 'Optional provider kind override for org-scoped packages (e.g. "@acme/billing-provider" with {"kind": "billing"}). Ecosystem packages must be named "jive-resource-provider-<kind>".',
+  description:
+    'Optional provider kind override for org-scoped packages (e.g. "@acme/billing-provider" with {"kind": "billing"}). Ecosystem packages must be named "jive-resource-provider-<kind>".',
 });
 export type ProviderConfig = Schema.Schema.Type<typeof ProviderConfigSchema>;
 
-const generatedFields = Object.fromEntries(
-  GENERATED_PACKAGE_JSON_FIELDS.map((field) => [field, Schema.optionalKey(Schema.Never)]),
-) as { readonly [Field in (typeof GENERATED_PACKAGE_JSON_FIELDS)[number]]: Schema.optionalKey<typeof Schema.Never> };
+const generatedFields = Struct.Record(GENERATED_PACKAGE_JSON_FIELDS, Schema.optionalKey(Schema.Never));
 
-const hasConvexPeer = (peerDependencies: Option.Option<Readonly<Record<string, string>>>): boolean =>
-  Option.exists(peerDependencies, (record) => record["convex"] !== undefined);
+/** What a resource provider's package.json sets as `jive.provider.kind`. */
+export const configuredKindOf = (packageJson: {
+  readonly jive: { readonly provider: Option.Option<ProviderConfig> };
+}): Option.Option<string> => Option.map(packageJson.jive.provider, ({ kind }) => kind);
 
 const makeResourceProviderSchema = (library: typeof LibrarySchema) =>
   Schema.Struct({
     ...makeJivePackageJsonSchema({
       library,
-      provider: Schema.optionalKey(ProviderConfigSchema),
+      provider: Schema.OptionFromOptionalKey(ProviderConfigSchema),
       [RESOURCE_PROVIDER_MANIFEST_KEY]: Schema.optionalKey(Schema.Never),
     }).fields,
     ...generatedFields,
   }).check(
     Schema.makeFilter((packageJson) => {
-      const problems: Array<string> = [];
-      if (!hasConvexPeer(packageJson.peerDependencies)) {
-        problems.push(`"convex" must be in peerDependencies: connectors and consumers share one Convex copy`);
-      }
-      const expected = expectedKindForPackageName({
-        packageName: packageJson.name,
-        configuredKind: packageJson.jive.provider?.kind,
-      });
-      if (Result.isFailure(expected)) {
-        problems.push(expected.failure);
-      }
-      return problems.length === 0 ? undefined : problems.join("\n");
+      const expected = expectedKindForPackageName({ packageName: packageJson.name, maybeConfiguredKind: configuredKindOf(packageJson) });
+      const problems = [
+        ...(Option.exists(packageJson.peerDependencies, Record.has("convex"))
+          ? []
+          : [`"convex" must be in peerDependencies: connectors and consumers share one Convex copy`]),
+        ...(Result.isFailure(expected) ? [expected.failure] : []),
+      ];
+      return problems.length === 0 ? true : problems.join("\n");
     }),
   );
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { isSafeId, readSegmentedIdMetadata, segmentedId, type IdPart } from "./ids";
+import { Option } from "effect";
+import { getSegmentedIdMetadata, isSafeId, segmentedId, type IdPart } from "./ids";
 
 describe("isSafeId", () => {
   test.each([
@@ -30,36 +31,42 @@ describe("segmentedId", () => {
 
   test("parses and round-trips case-insensitive ids with lowercase reach", () => {
     const repoId = segmentedId({ parts, ignoresCase: true, reach: "owner" });
-    const parsed = repoId.parse("Acme/My-Repo");
-    expect(parsed).toEqual({
-      id: "acme/my-repo",
-      reach: "acme",
-      parts: { owner: "Acme", repo: "My-Repo" },
-    });
-    expect(repoId.ofParts(parsed!.parts)).toEqual(parsed);
-    expect(repoId.parse("only-one")).toBeNull();
-    expect(repoId.parse("a/b/c")).toBeNull();
-    expect(repoId.parse("Acme/..")).toBeNull();
+    const parsed = { id: "acme/my-repo", reach: "acme", parts: { owner: "Acme", repo: "My-Repo" } };
+    expect(repoId.parseId("Acme/My-Repo")).toEqual(Option.some(parsed));
+    expect(repoId.fromParts(parsed.parts)).toEqual(Option.some(parsed));
+  });
+
+  test.each(["", "only-one", "a/b/c", "Acme/..", "Acme/", "/Acme", "Acme/a b", "Acme/*", "Acme/repo\n"])("refuses %p", (text) => {
+    expect(segmentedId({ parts, ignoresCase: true, reach: "owner" }).parseId(text)).toEqual(Option.none());
+  });
+
+  test("refuses parts a pattern doesn't match as a whole, whatever alternatives it has", () => {
+    const format = segmentedId({ parts: [{ name: "name", allowed: /^a|ab$/ }], ignoresCase: false, reach: "name" });
+    expect(format.parseId("a")).toEqual(Option.some({ id: "a", reach: "a", parts: { name: "a" } }));
+    expect(format.parseId("ab")).toEqual(Option.none());
+    expect(format.fromParts({ name: "xab" })).toEqual(Option.none());
+    expect(segmentedId({ parts, ignoresCase: false, reach: "owner" }).fromParts({ owner: "Acme", repo: "a/b" })).toEqual(Option.none());
+  });
+
+  test("refuses parts that lack one, and one that only an object's prototype has", () => {
+    const format = segmentedId({ parts: [{ name: "constructor", allowed: /^[a-z]+$/ }], ignoresCase: false, reach: "constructor" });
+    expect(Reflect.apply(format.fromParts, format, [{}])).toEqual(Option.none());
+    expect(format.parseId("abc")).toEqual(Option.some({ id: "abc", reach: "abc", parts: { constructor: "abc" } }));
   });
 
   test("preserves case in id when ignoresCase is false while lowercasing reach", () => {
     const repoId = segmentedId({ parts, ignoresCase: false, reach: "owner" });
-    const parsed = repoId.parse("Acme/My-Repo");
-    expect(parsed).toEqual({
-      id: "Acme/My-Repo",
-      reach: "acme",
-      parts: { owner: "Acme", repo: "My-Repo" },
-    });
+    expect(repoId.parseId("Acme/My-Repo")).toEqual(Option.some({ id: "Acme/My-Repo", reach: "acme", parts: { owner: "Acme", repo: "My-Repo" } }));
   });
 
-  test("exposes segmentedId metadata via readSegmentedIdMetadata without polluting enumerable keys", () => {
+  test("exposes segmentedId metadata via getSegmentedIdMetadata without polluting enumerable keys", () => {
     const repoId = segmentedId({ parts, ignoresCase: true, reach: "owner" });
-    expect(Object.keys(repoId).sort()).toEqual(["ofParts", "parse"]);
-    const metadata = readSegmentedIdMetadata(repoId);
-    expect(metadata).toBeDefined();
-    expect(metadata!.parts.map((part) => part.name)).toEqual(["owner", "repo"]);
-    expect(metadata!.ignoresCase).toBe(true);
-    expect(metadata!.reach).toBe("owner");
+    expect(Object.keys(repoId).sort()).toEqual(["fromParts", "parseId"]);
+    expect(getSegmentedIdMetadata(repoId)).toEqual(Option.some({ parts, ignoresCase: true, reach: "owner" }));
+  });
+
+  test("a format of its own has no metadata", () => {
+    expect(getSegmentedIdMetadata({ parseId: () => Option.none(), fromParts: () => Option.none() })).toEqual(Option.none());
   });
 
   test("rejects unanchored or stateful regex flags", () => {

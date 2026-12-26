@@ -1,3 +1,5 @@
+import { Array as Arr, Option, Record, Schema } from "effect";
+
 /**
  * Ids of an outside system's resources. An id is parsed into the parts it is made of or refused, and the grant, the
  * reach and the system's own call all come from the same parsed parts, so what is checked is what is acted on.
@@ -17,38 +19,25 @@ export interface ParsedId<Part extends string = string> {
   readonly parts: Readonly<Record<Part, string>>;
 }
 
-/** How one kind of id is written. `null` is a refusal: the text is no name the system allows. */
+/** How one kind of id is written. None is a refusal: the text is no name the system allows. */
 export interface IdFormat<Part extends string = string> {
-  parse(text: string): ParsedId<Part> | null;
-  ofParts(parts: Readonly<Record<Part, string>>): ParsedId<Part> | null;
+  parseId(text: string): Option.Option<ParsedId<Part>>;
+  fromParts(parts: Readonly<Record<Part, string>>): Option.Option<ParsedId<Part>>;
 }
 
+const SegmentedIdMetadataSchema = Schema.Struct({
+  parts: Schema.Array(Schema.Struct({ name: Schema.String, allowed: Schema.RegExp })),
+  ignoresCase: Schema.Boolean,
+  reach: Schema.String,
+});
 /** Structural metadata recorded on `segmentedId` formats for build-time validation and manifest serialization. */
-export interface SegmentedIdMetadata {
-  readonly parts: ReadonlyArray<IdPart>;
-  readonly ignoresCase: boolean;
-  readonly reach: string;
-}
+export interface SegmentedIdMetadata extends Schema.Schema.Type<typeof SegmentedIdMetadataSchema> {}
 
 const SEGMENTED_ID_METADATA = Symbol.for("jive.resourceProvider.segmentedId");
 
-/** Reads the `segmentedId` metadata attached to an `IdFormat`, when it was created by `segmentedId`. */
-export const readSegmentedIdMetadata = (format: IdFormat<any>): SegmentedIdMetadata | undefined => {
-  const value: unknown = Reflect.get(format, SEGMENTED_ID_METADATA);
-  if (
-    typeof value === "object"
-    && value !== null
-    && "parts" in value
-    && Array.isArray(value.parts)
-    && "ignoresCase" in value
-    && typeof value.ignoresCase === "boolean"
-    && "reach" in value
-    && typeof value.reach === "string"
-  ) {
-    return value as SegmentedIdMetadata;
-  }
-  return undefined;
-};
+/** The metadata `segmentedId` attached to an `IdFormat`; none for a format made any other way. */
+export const getSegmentedIdMetadata = (format: IdFormat): Option.Option<SegmentedIdMetadata> =>
+  Option.liftPredicate(Reflect.get(format, SEGMENTED_ID_METADATA), Schema.is(SegmentedIdMetadataSchema));
 
 /**
  * What no id of any type may hold, whatever its format allows: the gate checks it again after every parse, since ids end
@@ -59,6 +48,9 @@ export const isSafeId = ({ id, reach, parts }: ParsedId): boolean => {
   const safeSegments = (text: string): boolean => text.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
   return safeText(id) && safeSegments(id) && safeText(reach) && safeSegments(reach) && Object.values(parts).every((part) => safeText(part) && !part.includes("/"));
 };
+
+/** Whether a pattern matches the whole text, whatever alternatives the pattern has. */
+export const matchesWhole = (allowed: RegExp, text: string): boolean => Option.exists(Option.fromNullOr(allowed.exec(text)), ([matched]) => matched === text);
 
 /** Ids of a fixed number of "/"-separated parts, each matching its own pattern: "acme/site". */
 export const segmentedId = <const Part extends string>(format: {
@@ -74,29 +66,25 @@ export const segmentedId = <const Part extends string>(format: {
       throw new Error(`the pattern of the id part "${name}" must be ^…$ and have no flag but i`);
     }
   }
-  const ofParts = (parts: Readonly<Record<Part, string>>): ParsedId<Part> | null => {
-    const texts = format.parts.map(({ name }) => parts[name]);
-    // The whole text is matched, whatever alternatives the pattern has.
-    if (!format.parts.every(({ allowed }, index) => {
-      const value = texts[index];
-      return typeof value === "string" && allowed.exec(value)?.[0] === value;
-    })) {
-      return null;
-    }
-    const written = texts.join("/");
+  const hasAllowedParts = (texts: Readonly<Record<string, string>>): texts is Readonly<Record<Part, string>> =>
+    format.parts.every(({ name, allowed }) => Option.exists(Record.get(texts, name), (text) => matchesWhole(allowed, text)));
+  const fromParts = (texts: Readonly<Record<string, string>>): Option.Option<ParsedId<Part>> => {
+    if (!hasAllowedParts(texts)) return Option.none();
+    const parts: Readonly<Record<Part, string>> = texts;
+    const written = format.parts.map(({ name }) => parts[name]).join("/");
     const parsed: ParsedId<Part> = {
       id: format.ignoresCase ? written.toLowerCase() : written,
       reach: parts[format.reach].toLowerCase(),
       parts,
     };
-    return isSafeId(parsed) ? parsed : null;
+    return isSafeId(parsed) ? Option.some(parsed) : Option.none();
   };
   const idFormat: IdFormat<Part> = {
-    ofParts,
-    parse: (text) => {
+    fromParts,
+    parseId: (text) => {
       const texts = text.split("/");
-      if (texts.length !== format.parts.length) return null;
-      return ofParts(Object.fromEntries(format.parts.map(({ name }, index) => [name, texts[index]!])) as Record<Part, string>);
+      if (texts.length !== format.parts.length) return Option.none();
+      return fromParts(Object.fromEntries(Arr.zipWith(format.parts, texts, ({ name }, part) => [name, part] as const)));
     },
   };
   Object.defineProperty(idFormat, SEGMENTED_ID_METADATA, {

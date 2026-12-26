@@ -1,10 +1,5 @@
 import { v } from "convex/values";
-import {
-  defineResourceProvider,
-  defineResourceType,
-  segmentedId,
-  type ProviderComponentApi,
-} from "jive-abstract-resource-provider";
+import { defineResourceProvider, defineResourceType, segmentedId, type ComponentName, type ProviderComponentApi } from "jive-abstract-resource-provider";
 
 /** A sample resource ID scoped to an account. Replace with the real system's ID segments. */
 export const itemId = segmentedId({
@@ -36,15 +31,11 @@ export const resourceProvider = defineResourceProvider({
       id: itemId,
       createdIn: {
         id: itemId,
-        read: itemId.ofParts,
-        write: (_spec, { parts }) => ({ account: parts["account"]!, name: parts["name"]! }),
+        readId: itemId.fromParts,
+        write: (_spec, { parts }) => ({ account: parts.account, name: parts.name }),
       },
-      listedIn: {
-        id: null,
-        read: () => "everything",
-        write: (parent) => parent,
-      },
-      idAfter: () => "unchanged",
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
       permissions: ["read", "write"],
       requires: {
         create: "write",
@@ -58,5 +49,5 @@ export const resourceProvider = defineResourceProvider({
   },
 });
 
-export type ResourceProviderComponentApi<Name extends string | undefined = string | undefined> =
-  ProviderComponentApi<typeof resourceProvider, Name>;
+/** The functions an `example-provider` connector exposes, as its build checks them. */
+export type ResourceProviderComponentApi<Name extends ComponentName = ComponentName> = ProviderComponentApi<typeof resourceProvider, Name>;

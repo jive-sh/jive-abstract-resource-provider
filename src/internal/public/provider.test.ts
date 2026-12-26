@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { v, type Infer } from "convex/values";
-import { segmentedId } from "./ids";
+import { Option } from "effect";
+import { segmentedId, type ParsedId } from "./ids";
 import {
   defineProvider,
   defineResourceProvider,
   defineResourceType,
-  resourceTypeNamed,
+  getResourceType,
+  OPERATION_DEFAULTS,
   type ConnectorComponentApi,
   type ProviderComponentApi,
   type ProviderDefinition,
@@ -38,15 +40,16 @@ const objectStore = defineResourceProvider({
       id: bucketId,
       createdIn: {
         id: bucketId,
-        read: bucketId.ofParts,
-        write: (_spec, { parts }) => ({ account: parts["account"]!, name: parts["name"]! }),
+        readId: bucketId.fromParts,
+        write: (_spec, { parts }) => ({ account: parts.account, name: parts.name }),
       },
-      listedIn: { id: null, read: () => "everything", write: (parent) => parent },
-      idAfter: () => "unchanged",
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
       permissions: ["read", "write"],
       requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
       operations: {
         getObject: {
+          ...OPERATION_DEFAULTS,
           args: { key: v.string() },
           returns: v.union(v.object({ status: v.literal("ready"), url: v.string() }), unavailable),
           requires: "read",
@@ -64,11 +67,20 @@ describe("provider DSL", () => {
     expect(canonical.kind).toBe("object-store");
   });
 
-  test("resourceTypeNamed resolves declared types and returns null for unknown names", () => {
-    const bucket = resourceTypeNamed(objectStore, "bucket");
-    expect(bucket).not.toBeNull();
-    expect(bucket!.module).toBe("buckets");
-    expect(resourceTypeNamed(objectStore, "missing")).toBeNull();
+  test("getResourceType finds a declared type, and none by a name the provider doesn't declare", () => {
+    expect(getResourceType(objectStore, "bucket")).toEqual(Option.some(objectStore.resourceTypes.bucket));
+    for (const name of ["missing", "constructor", "toString", "__proto__"]) expect(getResourceType(objectStore, name)).toEqual(Option.none());
+  });
+
+  test("an operation acts on a resource and names no other id unless it says so", () => {
+    expect(objectStore.resourceTypes.bucket.operations.getObject).toMatchObject({ authorizeOn: "resource", idArguments: [], requires: "read" });
+  });
+
+  test("write gets the parts of the id by name, each one text", () => {
+    const { createdIn } = objectStore.resourceTypes.bucket;
+    const parsed: ParsedId<"account" | "name"> = { id: "acme/logs", reach: "acme", parts: { account: "acme", name: "logs" } };
+    expect(createdIn.readId({ account: "acme", name: "logs" })).toEqual(Option.some(parsed));
+    expect(createdIn.write({ account: "other", name: "other" }, parsed)).toEqual({ account: "acme", name: "logs" });
   });
 
   test("ProviderComponentApi and ConnectorComponentApi derive typed modules and operation return types", () => {

@@ -1,4 +1,4 @@
-import { Effect, FileSystem, Result, Schema, SchemaIssue, pipe } from "effect";
+import { Effect, FileSystem, Formatter, Option, Predicate, Record, Result, Schema, SchemaIssue, pipe } from "effect";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -20,11 +20,10 @@ export const BUILT_MANIFEST_PATH = join(BUILT_BASE_DIR, "package.json");
 
 const formatSchemaError = SchemaIssue.makeFormatterDefault();
 
-const fsOp = <A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> =>
-  Effect.mapError(effect, (error) => error.message);
+/** A file operation, failing with its message. */
+export const fsOp = <A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> => Effect.mapError(effect, (error) => error.message);
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const loadEntryExports = (entryPath: string): Effect.Effect<Readonly<Record<string, unknown>>, string> =>
   Effect.tryPromise({
@@ -32,41 +31,37 @@ const loadEntryExports = (entryPath: string): Effect.Effect<Readonly<Record<stri
       // Cache-busting query string ensures repeated loads in tests or rebuilds read current disk contents.
       const url = `${pathToFileURL(resolve(entryPath)).href}?t=${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const mod: unknown = await import(url);
-      return isRecord(mod) ? { ...mod } : {};
+      return Predicate.isObject(mod) ? { ...mod } : {};
     },
-    catch: (error) => `${entryPath} could not be imported: ${error instanceof Error ? error.message : String(error)}`,
+    catch: (error) => `${entryPath} could not be imported: ${messageOf(error)}`,
   });
 
-/** Loads the built entry point, validates the provider contract, and returns the serialized manifest. */
+/** Loads the built entry point, validates the provider contract, and returns its manifest. */
 export const inspectBuiltProvider = (input: {
   readonly rootDir: string;
   readonly packageName: string;
-  readonly configuredKind?: string | undefined;
+  readonly maybeConfiguredKind: Option.Option<string>;
 }): Effect.Effect<ResourceProviderManifest, string, FileSystem.FileSystem> =>
   Effect.gen(function* () {
+    const { rootDir, packageName, maybeConfiguredKind } = input;
     const fs = yield* FileSystem.FileSystem;
-    const entryPath = resolve(input.rootDir, BUILT_ENTRY_PATH);
+    const entryPath = resolve(rootDir, BUILT_ENTRY_PATH);
     if (!(yield* fsOp(fs.exists(entryPath)))) {
       return yield* Effect.fail(
         `${BUILT_ENTRY_PATH} is missing: export your resource provider from src/index.ts and run \`bun run jive:cicd:build\` first`,
       );
     }
 
-    const entry = yield* loadEntryExports(entryPath);
-    const extracted = extractResourceProviderManifest({
-      packageName: input.packageName,
-      configuredKind: input.configuredKind,
-      entry,
-    });
+    const extracted = extractResourceProviderManifest({ packageName, maybeConfiguredKind, entry: yield* loadEntryExports(entryPath) });
     if (Result.isFailure(extracted)) {
       const details = extracted.failure.map((problem) => `  - ${problem}`).join("\n");
-      return yield* Effect.fail(`Resource provider contract validation failed for ${input.packageName}:\n${details}`);
+      return yield* Effect.fail(`Resource provider contract validation failed for ${packageName}:\n${details}`);
     }
     return extracted.success;
   });
 
 /** Reads and parses `dist/base/package.json`. */
-const readBuiltManifestJson = (rootDir: string): Effect.Effect<Record<string, unknown>, string, FileSystem.FileSystem> =>
+const readBuiltManifestJson = (rootDir: string): Effect.Effect<Readonly<Record<string, unknown>>, string, FileSystem.FileSystem> =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const manifestPath = resolve(rootDir, BUILT_MANIFEST_PATH);
@@ -75,13 +70,10 @@ const readBuiltManifestJson = (rootDir: string): Effect.Effect<Record<string, un
     }
     const text = yield* fsOp(fs.readFileString(manifestPath));
     const parsed = yield* Effect.try({
-      try: () => JSON.parse(text) as unknown,
-      catch: (error) => `${BUILT_MANIFEST_PATH} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      try: (): unknown => JSON.parse(text),
+      catch: (error) => `${BUILT_MANIFEST_PATH} is not valid JSON: ${messageOf(error)}`,
     });
-    if (!isRecord(parsed)) {
-      return yield* Effect.fail(`${BUILT_MANIFEST_PATH} must contain a JSON object`);
-    }
-    return parsed;
+    return Predicate.isObject(parsed) ? parsed : yield* Effect.fail(`${BUILT_MANIFEST_PATH} must contain a JSON object`);
   });
 
 /** Writes `jive.resourceProvider` into `dist/base/package.json`, preserving any existing `jive` fields. */
@@ -92,32 +84,24 @@ export const writeResourceProviderManifest = (input: {
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const built = yield* readBuiltManifestJson(input.rootDir);
-    const existingJive = isRecord(built["jive"]) ? built["jive"] : {};
-    const updated: Record<string, unknown> = {
-      ...built,
-      jive: {
-        ...existingJive,
-        [RESOURCE_PROVIDER_MANIFEST_KEY]: input.manifest,
-      },
-    };
-    const manifestPath = resolve(input.rootDir, BUILT_MANIFEST_PATH);
-    yield* fsOp(fs.writeFileString(manifestPath, `${JSON.stringify(updated, null, 2)}\n`));
+    const published = yield* pipe(
+      Schema.encodeEffect(ResourceProviderManifestSchema)(input.manifest),
+      Effect.mapError((error) => `jive.${RESOURCE_PROVIDER_MANIFEST_KEY} can't be written: ${formatSchemaError(error.issue)}`),
+    );
+    const jive = { ...(Predicate.isObject(built["jive"]) ? built["jive"] : {}), [RESOURCE_PROVIDER_MANIFEST_KEY]: published };
+    yield* fsOp(fs.writeFileString(resolve(input.rootDir, BUILT_MANIFEST_PATH), `${Formatter.formatJson({ ...built, jive }, { space: 2 })}\n`));
   });
 
 /** Reads and validates `jive.resourceProvider` from `dist/base/package.json`. */
-export const readPublishedResourceProviderManifest = (
-  rootDir: string,
-): Effect.Effect<ResourceProviderManifest, string, FileSystem.FileSystem> =>
+export const readPublishedResourceProviderManifest = (rootDir: string): Effect.Effect<ResourceProviderManifest, string, FileSystem.FileSystem> =>
   Effect.gen(function* () {
-    const built = yield* readBuiltManifestJson(rootDir);
-    const jiveBlock = built["jive"];
-    if (!isRecord(jiveBlock) || !Object.hasOwn(jiveBlock, RESOURCE_PROVIDER_MANIFEST_KEY)) {
-      return yield* Effect.fail(
-        `${BUILT_MANIFEST_PATH} is missing jive.${RESOURCE_PROVIDER_MANIFEST_KEY}: run \`bun run jive:cicd:build\` first`,
-      );
+    const jive = (yield* readBuiltManifestJson(rootDir))["jive"];
+    const maybePublished = Predicate.isObject(jive) ? Record.get(jive, RESOURCE_PROVIDER_MANIFEST_KEY) : Option.none();
+    if (Option.isNone(maybePublished)) {
+      return yield* Effect.fail(`${BUILT_MANIFEST_PATH} is missing jive.${RESOURCE_PROVIDER_MANIFEST_KEY}: run \`bun run jive:cicd:build\` first`);
     }
     return yield* pipe(
-      Schema.decodeUnknownEffect(ResourceProviderManifestSchema, { onExcessProperty: "error" })(jiveBlock[RESOURCE_PROVIDER_MANIFEST_KEY]),
+      Schema.decodeUnknownEffect(ResourceProviderManifestSchema, { onExcessProperty: "error" })(maybePublished.value),
       Effect.catchTag("SchemaError", (error) =>
         Effect.fail(`${BUILT_MANIFEST_PATH} has an invalid jive.${RESOURCE_PROVIDER_MANIFEST_KEY} block:\n${formatSchemaError(error.issue)}`),
       ),

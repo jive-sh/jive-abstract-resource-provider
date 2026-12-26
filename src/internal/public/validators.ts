@@ -1,4 +1,5 @@
-import { v, type VObject } from "convex/values";
+import { v } from "convex/values";
+import type { Shape } from "./provider";
 
 /** The validators every connector's and resource provider's functions share. */
 
@@ -122,7 +123,7 @@ export const unavailable = v.object({ status: v.literal("unavailable"), reason: 
 /** `notEnded`: the credential couldn't be opened, so it may still be valid at the system. */
 export const disconnected = v.object({ status: v.literal("disconnected"), notEnded: v.optional(v.string()) });
 
-export const ensuredOf = <Resource extends VObject<any, any, any, any>>(resource: Resource) =>
+export const ensuredOf = <Resource extends Shape>(resource: Resource) =>
   v.union(
     v.object({ status: v.literal("ready"), resource }),
     v.object({ status: v.literal("inProgress"), retryAfterSeconds: v.number() }),
@@ -131,5 +132,22 @@ export const ensuredOf = <Resource extends VObject<any, any, any, any>>(resource
     refused,
   );
 
-export const listedOf = <Resource extends VObject<any, any, any, any>>(resource: Resource) =>
+export const listedOf = <Resource extends Shape>(resource: Resource) =>
   v.object({ status: v.literal("listed"), resources: v.array(resource) });
+
+/**
+ * What the functions of a connector's `connection` module take and answer beside the shapes above. `ConnectionApi` reads its
+ * types from these, since what crosses Convex holds null and missing fields where the code on either side holds an `Option`.
+ */
+const account = v.object({ id: v.string(), name: v.string() });
+const expiresAt = v.union(v.number(), v.null());
+export const noArguments = v.object({});
+export const nothing = v.null();
+export const requestArguments = v.object({
+  requested: v.array(resourceTypeRef),
+  replacing: v.optional(v.object({ connection, organization: v.string() })),
+});
+export const connectionStatus = v.object({ status: v.literal("connected"), account, expiresAt });
+export const disconnectArguments = v.object({ connection, organization: v.string(), forgetUnreadable: v.optional(v.boolean()) });
+export const organizationConnection = v.object({ connection, account, expiresAt, resources: v.array(resourceTypeRef) });
+export const exportedConnectionIfAny = v.union(exportedConnection, v.null());

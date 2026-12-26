@@ -1,0 +1,206 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { Formatter } from "effect";
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import samplePackageJson from "../../template/package.json";
+
+/**
+ * The hooks as a pipeline step runs them: this package's CLI, bundled into an installed copy of this package and run as a
+ * process of its own on the sample provider. A script stands in for the `jive-library` of the jive-abstract-library installed
+ * beside it: it prints its arguments, builds what the real one would, and exits with the code STAND_IN_EXIT_CODE holds.
+ */
+
+const packageRoot = resolve(import.meta.dir, "..", "..", "..");
+/** Outside this repository, so that no node_modules above it holds a jive-abstract-library. */
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "resource-provider-cicd-")));
+const INSTALLED_CLI = "node_modules/jive-abstract-resource-provider/dist/jive-resource-provider.js";
+const withLibrary = join(scratch, "with-library", INSTALLED_CLI);
+const withoutLibrary = join(scratch, "without-library", INSTALLED_CLI);
+/** Another jive-library, on PATH, as a provider that installs another version of the library has. */
+const onPath = join(scratch, "on-path");
+/** What the build leaves in dist/base/dist: the sample provider, and one that breaks its contract. */
+const entries = { sample: join(scratch, "entries", "sample", "index.js"), broken: join(scratch, "entries", "broken.js") };
+const provider = join(scratch, "provider");
+const builtManifest = join(provider, "dist/base/package.json");
+
+/** What jive-abstract-library's build writes, with a field of its own under `jive`. */
+const BUILT = { name: samplePackageJson.name, version: "0.1.0-local", files: ["dist", "src"], jive: { kept: [1, "two"] } };
+
+// Each hook starts Bun, which takes seconds on a busy machine.
+setDefaultTimeout(60_000);
+
+async function writeScript(path: string, text: string) {
+  await Bun.write(path, `#!/bin/sh\n${text}`);
+  chmodSync(path, 0o755);
+}
+
+async function bundle(input: { readonly entrypoint: string; readonly outdir: string }) {
+  const { success, logs } = await Bun.build({ entrypoints: [join(packageRoot, input.entrypoint)], target: "bun", outdir: input.outdir });
+  if (!success) throw new Error(logs.join("\n"));
+}
+
+beforeAll(async () => {
+  for (const cli of [withLibrary, withoutLibrary]) await bundle({ entrypoint: "src/entrypoints/jive-resource-provider.ts", outdir: resolve(cli, "..") });
+  await bundle({ entrypoint: "src/template/src/index.ts", outdir: resolve(entries.sample, "..") });
+  await Bun.write(entries.broken, 'export const other = { kind: "other", resourceTypes: {} };\n');
+  const library = join(scratch, "with-library", "node_modules", "jive-abstract-library");
+  await Bun.write(join(library, "package.json"), "{}");
+  await Bun.write(join(library, "built.json"), JSON.stringify(BUILT));
+  await writeScript(
+    join(library, "bin", "jive-library"),
+    `echo "jive-library $*"
+if [ "$2" = build ]; then mkdir -p dist/base/dist && cp "$STAND_IN_ENTRY" dist/base/dist/index.js && cp ${join(library, "built.json")} dist/base/package.json; fi
+exit "$STAND_IN_EXIT_CODE"
+`,
+  );
+  await writeScript(join(onPath, "jive-library"), 'echo "the jive-library on PATH"\n');
+});
+beforeEach(() => {
+  rmSync(provider, { recursive: true, force: true });
+  for (const path of ["package.json", "README.md", "tsconfig.json"]) cpSync(join(packageRoot, "src/template", path), join(provider, path));
+});
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+const DEFAULTS = { cli: withLibrary, libraryExitCode: 0, entry: entries.sample };
+
+async function run(command: ReadonlyArray<string>, { cli, libraryExitCode, entry }: typeof DEFAULTS) {
+  const child = Bun.spawn([process.execPath, cli, ...command], {
+    cwd: provider,
+    env: { PATH: `${onPath}:/usr/bin:/bin`, HOME: scratch, STAND_IN_EXIT_CODE: String(libraryExitCode), STAND_IN_ENTRY: entry },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  return { exitCode, stdout, stderr };
+}
+
+const readBuilt = () => readFileSync(builtManifest, "utf8");
+
+describe("a hook jive-abstract-library runs", () => {
+  test.each(["get-config", "deploy-plan", "upload-artifacts"])(
+    "%s is that of the library this package depends on, not of one on PATH, with stdout holding only what it prints",
+    async (hook) => {
+      const { exitCode, stdout } = await run(["cicd", hook], DEFAULTS);
+      expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: `jive-library cicd ${hook}\n` });
+    },
+  );
+
+  test("fails, naming the exit code, when jive-library fails", async () => {
+    const { exitCode, stderr } = await run(["cicd", "deploy-plan"], { ...DEFAULTS, libraryExitCode: 3 });
+    expect(exitCode).toBe(1);
+    expect(stderr).toEndWith("✗ jive-library cicd deploy-plan exited 3\n");
+  });
+
+  test("fails, saying what is missing, when jive-abstract-library is not installed, whatever PATH holds", async () => {
+    const { exitCode, stdout, stderr } = await run(["cicd", "audit"], { ...DEFAULTS, cli: withoutLibrary });
+    expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(stderr).toStartWith("✗ jive-abstract-library is not installed for ");
+  });
+
+  test.each(["get-config", "build", "audit"])("%s runs nothing for a package.json that is no resource provider's", async (hook) => {
+    await Bun.write(join(provider, "package.json"), JSON.stringify({ ...samplePackageJson, name: "example-provider" }));
+    const { exitCode, stdout, stderr } = await run(["cicd", hook], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(stderr).toContain('resource provider package "example-provider" must be named "jive-resource-provider-<kind>"');
+  });
+});
+
+describe("build", () => {
+  test("runs jive-abstract-library's, then adds jive.resourceProvider to what it built and writes package.schema.json", async () => {
+    const { exitCode, stdout, stderr } = await run(["cicd", "build"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: "jive-library cicd build\n" });
+    expect(stderr).toContain('Wrote jive.resourceProvider for "example-provider" (export "resourceProvider", 1 resource type(s)) into dist/base/package.json');
+    const built: unknown = JSON.parse(readBuilt());
+    expect(built).toMatchObject({
+      ...BUILT,
+      jive: { ...BUILT.jive, resourceProvider: { kind: "example-provider", resourceTypes: [{ name: "item", idParts: ["account", "name"], operations: [] }] } },
+    });
+    expect(readBuilt()).toBe(`${Formatter.formatJson(built, { space: 2 })}\n`);
+    expect(readFileSync(join(provider, "package.schema.json"), "utf8")).toStartWith('{\n  "dialect": "draft-2020-12",\n');
+  });
+
+  test("removes what was built when the provider breaks its contract, so that nothing can publish it", async () => {
+    const { exitCode, stderr } = await run(["cicd", "build"], { ...DEFAULTS, entry: entries.broken });
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain('provider.kind is "other", but package "jive-resource-provider-example-provider" requires kind "example-provider"');
+    expect(existsSync(join(provider, "dist/base"))).toBe(false);
+  });
+
+  test("validates nothing when jive-abstract-library's fails", async () => {
+    const { exitCode, stderr } = await run(["cicd", "build"], { ...DEFAULTS, entry: entries.broken, libraryExitCode: 2 });
+    expect(exitCode).toBe(1);
+    expect(stderr).toEndWith("✗ jive-library cicd build exited 2\n");
+  });
+
+  test("runs nothing when jive.library.copy names a file that isn't there", async () => {
+    rmSync(join(provider, "README.md"));
+    const { exitCode, stdout, stderr } = await run(["cicd", "build"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(stderr).toContain('"README.md" does not exist in the package');
+  });
+});
+
+describe("audit", () => {
+  beforeEach(async () => {
+    expect((await run(["cicd", "build"], DEFAULTS)).exitCode).toBe(0);
+  });
+
+  test("runs jive-abstract-library's, then checks the built contract", async () => {
+    const { exitCode, stdout, stderr } = await run(["cicd", "audit"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: "jive-library cicd audit\n" });
+    expect(stderr).toContain('Validated resource provider "example-provider" (export "resourceProvider", 1 resource type(s))');
+  });
+
+  test("fails when jive-abstract-library's does", async () => {
+    const { exitCode, stderr } = await run(["cicd", "audit"], { ...DEFAULTS, libraryExitCode: 1 });
+    expect(exitCode).toBe(1);
+    expect(stderr).toEndWith("✗ jive-library cicd audit exited 1\n");
+  });
+
+  test.each([
+    { name: "cicd audit", command: ["cicd", "audit"] },
+    { name: "validate", command: ["validate"] },
+  ])("$name fails when dist/base/package.json says something else than the built provider", async ({ command }) => {
+    await Bun.write(builtManifest, readBuilt().replace('"label": "Items"', '"label": "Things"'));
+    const { exitCode, stderr } = await run(command, DEFAULTS);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("dist/base/package.json's jive.resourceProvider does not match the built provider in dist/base/dist/index.js");
+  });
+});
+
+describe("deploy", () => {
+  test("publishes a build that has jive.resourceProvider", async () => {
+    expect((await run(["cicd", "build"], DEFAULTS)).exitCode).toBe(0);
+    const { exitCode, stdout } = await run(["cicd", "deploy"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: "jive-library cicd deploy\n" });
+  });
+
+  test.each([
+    { name: "no build", contents: [], problem: "dist/base/package.json is missing: run `bun run jive:cicd:build` first" },
+    { name: "a build that is not JSON", contents: ["{"], problem: "dist/base/package.json is not valid JSON: " },
+    { name: "a build that is no object", contents: ["[]"], problem: "dist/base/package.json must contain a JSON object" },
+    { name: "a build without jive.resourceProvider", contents: [JSON.stringify(BUILT)], problem: "dist/base/package.json is missing jive.resourceProvider" },
+    {
+      name: "a build whose jive.resourceProvider is malformed",
+      contents: [JSON.stringify({ jive: { resourceProvider: { kind: "example-provider", exportName: "class", resourceTypes: [] } } })],
+      problem: 'dist/base/package.json has an invalid jive.resourceProvider block:\n"class" is a reserved JavaScript keyword',
+    },
+  ])("publishes nothing given $name", async ({ contents, problem }) => {
+    for (const text of contents) await Bun.write(builtManifest, text);
+    const { exitCode, stdout, stderr } = await run(["cicd", "deploy"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(stderr).toContain(problem);
+  });
+});
+
+test("dev writes package.schema.json, and says what it watches", async () => {
+  const schema = join(provider, "package.schema.json");
+  const dev = Bun.spawn([process.execPath, withLibrary, "dev"], { cwd: provider, env: { PATH: "/usr/bin:/bin", HOME: scratch }, stdout: "ignore", stderr: "pipe" });
+  try {
+    while (!existsSync(schema)) await Bun.sleep(50);
+  } finally {
+    dev.kill();
+  }
+  expect(await new Response(dev.stderr).text()).toContain(`Watching ${provider} (src, package.json)`);
+});

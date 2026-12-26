@@ -1,68 +1,32 @@
-import { Effect, FileSystem, Layer, Option, Schema, pipe, type Context } from "effect";
 import { BunFileSystem } from "@effect/platform-bun";
-import {
-  loadPackageJson,
-  makeCicdCommandFactory,
-  OSPlatform,
-  OSPlatformImpl,
-  packageRootDir,
-  resolveCopyEntries,
-} from "jive-abstract-library";
+import { Effect, FileSystem, Formatter, Schema, pipe } from "effect";
+import { loadPackageJson, makeCicdCommandFactory, packageRootDir, resolveCopyEntries, runLibraryHook, type LibraryHook } from "jive-abstract-library";
 import { resolve } from "node:path";
+import type { ResourceProviderManifest } from "../public/resource-provider-manifest";
 import {
   BUILT_BASE_DIR,
+  fsOp,
   inspectBuiltProvider,
   readPublishedResourceProviderManifest,
   verifyBuiltManifestMatches,
   writeResourceProviderManifest,
 } from "./inspect-provider";
-import { genPackageJsonSchema, ResourceProviderPackageJsonSchema } from "./manifest";
+import { configuredKindOf, genPackageJsonSchema, ResourceProviderPackageJsonSchema } from "./manifest";
 
 /**
- * The six CI/CD hooks of `jive-abstract-resource-provider`, reusing `jive-abstract-library`'s CLI and exports:
- * - `get-config`, `deploy-plan`, `upload-artifacts`, and `deploy` delegate to `jive-library` after validating the
- *   resource-provider manifest.
- * - `build` runs `jive-library cicd build`, validates the built provider contract, writes `jive.resourceProvider`
- *   into `dist/base/package.json`, and refreshes `package.schema.json`.
- * - `audit` validates the source manifest, runs TypeScript typecheck and unit tests, and re-validates both the built
- *   provider contract and `dist/base/package.json`'s `jive.resourceProvider` metadata.
+ * The six CI/CD hooks of `jive-abstract-resource-provider`. A resource provider is a library with a contract, so each hook
+ * is jive-abstract-library's: `runLibraryHook` runs the version of that library this package depends on, whichever one the
+ * provider itself installs, so every provider is checked by the same rules. This package adds:
+ * - `get-config` checks package.json against the resource provider schema first.
+ * - `build` validates the built provider contract, writes `jive.resourceProvider` into `dist/base/package.json`, and
+ *   refreshes `package.schema.json`.
+ * - `audit` validates the built provider contract again, and that `jive.resourceProvider` is what it says.
+ * - `deploy` refuses a build without `jive.resourceProvider`.
  */
 
-const LIBRARY_CLI = "jive-library";
 const PACKAGE_SCHEMA_FILE = "package.schema.json";
-const TEST_DIRECTORIES = ["src", "test"] as const;
-const TEST_FILE_SUFFIX = ".test.ts";
 
-const hookLayer = pipe(OSPlatformImpl.Layer, Layer.provideMerge(BunFileSystem.layer));
-const { makeCicdCommand } = makeCicdCommandFactory(hookLayer);
-
-type HookDeps = Context.Service.Identifier<typeof OSPlatform> | FileSystem.FileSystem;
-
-const fsOp = <A>(effect: Effect.Effect<A, { readonly message: string }>): Effect.Effect<A, string> =>
-  Effect.mapError(effect, (error) => error.message);
-
-/** Runs one of `jive-abstract-library`'s hooks with inherited stdio, keeping `get-config` and `deploy-plan` stdout clean. */
-function* runLibraryHook(hook: string): Effect.fn.Return<void, string, Context.Service.Identifier<typeof OSPlatform>> {
-  const osPlatform = yield* OSPlatform;
-  const maybeCli = yield* osPlatform.findExecutable(LIBRARY_CLI);
-  if (Option.isNone(maybeCli)) {
-    return yield* Effect.fail(
-      `${LIBRARY_CLI} is not on PATH: jive-abstract-resource-provider delegates library hooks to jive-abstract-library;`
-      + ` run the hook via \`bun run jive:cicd:<hook>\`, which puts node_modules/.bin on PATH`,
-    );
-  }
-  yield* Effect.logInfo(`Running jive-abstract-library's ${hook} hook: ${maybeCli.value} cicd ${hook}`);
-  const { exitCode } = yield* osPlatform.spawnProcess({
-    command: maybeCli.value,
-    args: ["cicd", hook],
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if (exitCode !== 0) {
-    return yield* Effect.fail(`${LIBRARY_CLI} cicd ${hook} exited with code ${exitCode}`);
-  }
-}
+const { makeCicdCommand } = makeCicdCommandFactory(BunFileSystem.layer);
 
 function* loadManifest() {
   return yield* loadPackageJson(ResourceProviderPackageJsonSchema);
@@ -71,94 +35,24 @@ function* loadManifest() {
 /** Writes the resource-provider JSON Schema to `package.schema.json` for editor validation. */
 function* writePackageSchema(rootDir: string): Effect.fn.Return<void, string, FileSystem.FileSystem> {
   const fs = yield* FileSystem.FileSystem;
-  const schema = yield* genPackageJsonSchema;
-  const document = Schema.toJsonSchemaDocument(schema);
-  const schemaPath = resolve(rootDir, PACKAGE_SCHEMA_FILE);
-  yield* fsOp(fs.writeFileString(schemaPath, `${JSON.stringify(document, null, 2)}\n`));
+  const document = Schema.toJsonSchemaDocument(yield* genPackageJsonSchema);
+  yield* fsOp(fs.writeFileString(resolve(rootDir, PACKAGE_SCHEMA_FILE), `${Formatter.formatJson(document, { space: 2 })}\n`));
 }
 
-/** Checks whether any `*.test.ts` file exists under a directory. */
-function hasTestsIn(dir: string): Effect.Effect<boolean, string, FileSystem.FileSystem> {
-  return Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    if (!(yield* fsOp(fs.exists(dir)))) return false;
-    const stat = yield* fsOp(fs.stat(dir));
-    if (stat.type !== "Directory") return false;
-    for (const entry of yield* fsOp(fs.readDirectory(dir))) {
-      if (entry === "node_modules" || entry === "dist") continue;
-      const fullPath = resolve(dir, entry);
-      const childStat = yield* fsOp(fs.stat(fullPath));
-      if (childStat.type === "Directory") {
-        if (yield* hasTestsIn(fullPath)) return true;
-      } else if (entry.endsWith(TEST_FILE_SUFFIX)) {
-        return true;
-      }
-    }
-    return false;
-  });
+/** Validates the provider the build left in `dist/base`, and answers with its manifest. */
+function* inspectBuild(rootDir: string): Effect.fn.Return<ResourceProviderManifest, string, FileSystem.FileSystem> {
+  const manifest = yield* loadManifest();
+  return yield* inspectBuiltProvider({ rootDir, packageName: manifest.name, maybeConfiguredKind: configuredKindOf(manifest) });
 }
 
-function* runTypecheck(rootDir: string): Effect.fn.Return<void, string, HookDeps> {
-  const fs = yield* FileSystem.FileSystem;
-  const osPlatform = yield* OSPlatform;
-  const { os } = yield* osPlatform.getCurrentPlatform();
-  const tscBinary = resolve(rootDir, "node_modules", ".bin", os === "win32" ? "tsc.cmd" : "tsc");
-  if (!(yield* fsOp(fs.exists(tscBinary)))) {
-    return yield* Effect.fail("TypeScript is required to audit a resource provider. Install typescript as a devDependency.");
-  }
-  const tsconfigPath = resolve(rootDir, "tsconfig.json");
-  yield* Effect.logInfo("Typechecking with tsc --noEmit -p tsconfig.json");
-  const { exitCode } = yield* osPlatform.spawnProcess({
-    command: tscBinary,
-    args: ["--noEmit", "-p", tsconfigPath],
-    cwd: rootDir,
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if (exitCode !== 0) {
-    return yield* Effect.fail(`tsc --noEmit failed with exit code ${exitCode}`);
-  }
-}
-
-function* runUnitTests(rootDir: string): Effect.fn.Return<void, string, HookDeps> {
-  const osPlatform = yield* OSPlatform;
-  const dirsWithTests: Array<string> = [];
-  for (const dir of TEST_DIRECTORIES) {
-    if (yield* hasTestsIn(resolve(rootDir, dir))) {
-      dirsWithTests.push(dir);
-    }
-  }
-  if (dirsWithTests.length === 0) {
-    yield* Effect.logInfo("No unit test files found under src/ or test/");
-    return;
-  }
-  yield* Effect.logInfo(`Running unit tests in ${dirsWithTests.join(", ")}`);
-  const { exitCode } = yield* osPlatform.spawnProcess({
-    command: "bun",
-    args: ["test", ...dirsWithTests],
-    cwd: rootDir,
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if (exitCode !== 0) {
-    return yield* Effect.fail(`bun test exited with code ${exitCode}`);
-  }
-}
+const describe = ({ kind, exportName, resourceTypes }: ResourceProviderManifest): string =>
+  `"${kind}" (export "${exportName}", ${resourceTypes.length} resource type(s))`;
 
 function* validateBuiltStep(): Effect.fn.Return<void, string, FileSystem.FileSystem> {
   const rootDir = yield* packageRootDir;
-  const manifest = yield* loadManifest();
-  const extracted = yield* inspectBuiltProvider({
-    rootDir,
-    packageName: manifest.name,
-    configuredKind: manifest.jive.provider?.kind,
-  });
+  const extracted = yield* inspectBuild(rootDir);
   yield* verifyBuiltManifestMatches({ rootDir, expected: extracted });
-  yield* Effect.logInfo(
-    `Validated resource provider "${extracted.kind}" (export "${extracted.exportName}", ${extracted.resourceTypes.length} resource type(s))`,
-  );
+  yield* Effect.logInfo(`Validated resource provider ${describe(extracted)}`);
 }
 
 export const validateCommand = makeCicdCommand(
@@ -166,6 +60,12 @@ export const validateCommand = makeCicdCommand(
   "validate the built resource provider contract and dist/base/package.json's jive.resourceProvider metadata",
   validateBuiltStep,
 );
+
+function delegatingHook(hook: LibraryHook, description: string) {
+  return makeCicdCommand(hook, description, function* () {
+    yield* runLibraryHook(hook);
+  });
+}
 
 /** The six hooks Jive's reusable pipeline calls, by the names `CICD_API.md` gives them. */
 export const cicd = {
@@ -188,51 +88,30 @@ export const cicd = {
 
       const fs = yield* FileSystem.FileSystem;
       const extracted = yield* pipe(
-        inspectBuiltProvider({
-          rootDir,
-          packageName: manifest.name,
-          configuredKind: manifest.jive.provider?.kind,
-        }),
+        Effect.gen(() => inspectBuild(rootDir)),
         Effect.onError(() => Effect.ignore(fs.remove(resolve(rootDir, BUILT_BASE_DIR), { recursive: true, force: true }))),
       );
       yield* writeResourceProviderManifest({ rootDir, manifest: extracted });
       yield* writePackageSchema(rootDir);
-      yield* Effect.logInfo(
-        `Wrote jive.resourceProvider for "${extracted.kind}" (export "${extracted.exportName}", ${extracted.resourceTypes.length} resource type(s)) into dist/base/package.json`,
-      );
+      yield* Effect.logInfo(`Wrote jive.resourceProvider for ${describe(extracted)} into dist/base/package.json`);
     },
   ),
   audit: makeCicdCommand(
     "audit",
-    "typecheck, run unit tests, and validate the built resource provider contract and jive.resourceProvider metadata",
+    "type-check, test, lint and format-check the package's own code, then validate the built resource provider contract and jive.resourceProvider metadata",
     function* () {
-      const rootDir = yield* packageRootDir;
       yield* loadManifest();
-      yield* runTypecheck(rootDir);
-      yield* runUnitTests(rootDir);
+      yield* runLibraryHook("audit");
       yield* validateBuiltStep();
     },
   ),
-  "deploy-plan": makeCicdCommand(
-    "deploy-plan",
-    "print whether this environment has a version to publish, as jive-abstract-library decides it",
-    function* () {
-      yield* runLibraryHook("deploy-plan");
-    },
-  ),
-  "upload-artifacts": makeCicdCommand(
-    "upload-artifacts",
-    "jive-abstract-library's upload-artifacts",
-    function* () {
-      yield* runLibraryHook("upload-artifacts");
-    },
-  ),
+  "deploy-plan": delegatingHook("deploy-plan", "print whether this environment has a version to publish, as jive-abstract-library decides it"),
+  "upload-artifacts": delegatingHook("upload-artifacts", "jive-abstract-library's upload-artifacts"),
   deploy: makeCicdCommand(
     "deploy",
     "verify jive.resourceProvider in dist/base/package.json and publish the built package with jive-abstract-library",
     function* () {
-      const rootDir = yield* packageRootDir;
-      yield* readPublishedResourceProviderManifest(rootDir);
+      yield* readPublishedResourceProviderManifest(yield* packageRootDir);
       yield* runLibraryHook("deploy");
     },
   ),
