@@ -28,7 +28,7 @@ export const RESOURCE_PROVIDER_PACKAGE_PREFIX = "jive-resource-provider-";
 /** The five standard CRUD actions every resource type exposes; custom operations may not collide with them. */
 export const STANDARD_CRUD_ACTIONS = ["create", "get", "list", "update", "remove"] as const;
 
-/** Arguments every connector call reserves; custom operations may not declare them (`spec` allowed with `authorizeAt: "createdIn"`). */
+/** Arguments every connector call reserves; custom operations may not declare them (`spec` allowed with `authorizeOn: "createdIn"`). */
 export const RESERVED_OPERATION_ARGUMENTS = ["id", "parts", "connection", "caller", "token", "ctx", "immutableIds", "spec", "changes", "parent"] as const;
 
 const KIND_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;

@@ -19,7 +19,7 @@
     "@types/bun": "^1.4.4",
     "convex": "1.52.0",
     "effect": "4.2.2",
-    "jive-abstract-abstraction": "0.5.0",
+    "jive-abstract-abstraction": "0.5.1",
     "jive-abstract-resource-provider": "file:.",
     "typescript": "^5.9.3"
   },
