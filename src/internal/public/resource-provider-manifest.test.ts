@@ -345,7 +345,15 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     {
       name: "an operation written for 0.1, whose grant would otherwise be checked on the resource",
       exported: withProject({ operations: { ping: { authorizeAt: "createdIn", idArguments: [], args: {}, returns: v.null(), requires: "read" } } }),
-      problems: [`${P}.operations.ping.authorizeOn must be "resource" or "createdIn"`],
+      problems: [
+        `${P}.operations.ping.authorizeAt is no field of a definition, which has args, returns, requires, authorizeOn, idArguments`,
+        `${P}.operations.ping.authorizeOn must be "resource" or "createdIn"`,
+      ],
+    },
+    {
+      name: "an operation that spreads the defaults and says what its id names the old way, which compiles",
+      exported: withOperation({ authorizeAt: "createdIn" }),
+      problems: [`${P}.operations.ping.authorizeAt is no field of a definition, which has args, returns, requires, authorizeOn, idArguments`],
     },
     {
       name: "arguments every call has",
@@ -968,6 +976,10 @@ describe("cross-resource setup contracts", () => {
     );
     expect(Result.isFailure(badAuthOn)).toBe(true);
     expect(Option.getOrThrow(Result.getFailure(badAuthOn)).join("\n")).toContain('authorizeOn must be "resource" or "createdIn"');
+
+    // The defaults with the old name beside them, which compiles and would be authorized on the resource
+    const oldName = validate(Option.some({ ...SETUP_DEFAULTS, authorizeAt: "createdIn", requires: "publish", resourceArguments: [], returns: v.null() }));
+    expect(Option.getOrThrow(Result.getFailure(oldName)).join("\n")).toContain("setup.authorizeAt is no field of a definition");
 
     // Malformed provider references
     for (const badProvider of ["", "Git-Host", "git_host", "git/host", "git.host", "__proto__", "-git"]) {

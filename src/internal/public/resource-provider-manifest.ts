@@ -32,7 +32,19 @@ export const STANDARD_CRUD_ACTIONS = ["create", "get", "list", "update", "remove
 export const SETUP_ACTION = "setup" as const;
 
 /** Arguments every connector call reserves; custom operations may not declare them (`spec` allowed with `authorizeOn: "createdIn"`). */
-export const RESERVED_OPERATION_ARGUMENTS = ["id", "parts", "connection", "caller", "token", "ctx", "immutableIds", "spec", "changes", "parent"] as const;
+export const RESERVED_OPERATION_ARGUMENTS = [
+  "id",
+  "parts",
+  "connection",
+  "caller",
+  "token",
+  "ctx",
+  "immutableIds",
+  "maybeImmutableIds",
+  "spec",
+  "changes",
+  "parent",
+] as const;
 
 const KIND_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -649,6 +661,26 @@ const validateSetupResourceArguments = (
   return { resourceArguments, names };
 };
 
+const OPERATION_FIELDS = Object.keys({ args: true, returns: true, requires: true, authorizeOn: true, idArguments: true } satisfies Record<
+  keyof OperationDefinition,
+  true
+>);
+const SETUP_FIELDS = Object.keys({ requires: true, authorizeOn: true, resourceArguments: true, args: true, returns: true } satisfies Record<
+  keyof SetupDefinition,
+  true
+>);
+
+/**
+ * Refuses a field the definition doesn't have. An old name or a typo compiles beside the defaults a definition spreads, and
+ * would leave the default in place: `authorizeAt: "createdIn"` would still be authorized on a resource.
+ */
+const refuseUnknownFields = (input: Checked & { readonly definition: object; readonly fields: ReadonlyArray<string> }): void => {
+  const { label, problems, definition, fields } = input;
+  for (const name of Object.keys(definition).filter((each) => !fields.includes(each))) {
+    problems.push(`${label}.${name} is no field of a definition, which has ${fields.join(", ")}`);
+  }
+};
+
 const validateSetup = (
   input: Checked & {
     readonly rawSetup: unknown;
@@ -660,6 +692,7 @@ const validateSetup = (
     problems.push(`${label} must be a SetupDefinition object`);
     return Option.none();
   }
+  refuseUnknownFields({ label, problems, definition: rawSetup, fields: SETUP_FIELDS });
 
   const maybeRequiresField = Record.get(rawSetup, "requires");
   const maybeRequires = Option.filter(maybeRequiresField, (value): value is string => typeof value === "string" && value.length > 0);
@@ -776,6 +809,7 @@ const validateOperation = (
     problems.push(`${label} must be an OperationDefinition object`);
     return Option.none();
   }
+  refuseUnknownFields({ label, problems, definition: operation, fields: OPERATION_FIELDS });
 
   const isPermitted = permissions.includes(operation.requires);
   if (!isPermitted) {
