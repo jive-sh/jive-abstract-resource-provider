@@ -1,0 +1,8 @@
+{
+  "extends": "jive-abstract-library/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "jive-abstract-resource-provider": ["./src/index.ts"]
+    }
+  }
+}

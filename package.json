@@ -1,0 +1,68 @@
+{
+  "$schema": "./package.schema.json",
+  "license": "MIT",
+  "name": "jive-abstract-resource-provider",
+  "description": "The Jive abstract every resource provider extends: defines resource types, ID formats, permissions, operations, and the jive-resource-provider CLI.",
+  "version": "0.1.0",
+  "type": "module",
+  "peerDependencies": {
+    "convex": "^1.48.0",
+    "effect": "^4.0.0",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "^4.1.4",
+    "jive-abstract-library": "0.17.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "convex": "1.52.0",
+    "effect": "4.2.2",
+    "jive-abstract-abstraction": "0.4.1",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "jive:cicd:get-config": "jive-abstraction cicd get-config",
+    "jive:cicd:build": "jive-abstraction cicd build",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && bun test --tsconfig-override=tsconfig.json src",
+    "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-abstraction cicd deploy",
+    "dev": "jive-abstraction dev"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "jive": {
+    "cicd": {
+      "deploy": {
+        "verb": "Publish Tag",
+        "branches": {
+          "main": [
+            "latest"
+          ]
+        },
+        "previews": false,
+        "sequentially": true
+      },
+      "runsOnPullRequests": true,
+      "runsOn": "ubuntu-latest",
+      "requiredSecrets": [
+        "NPM_TOKEN"
+      ]
+    },
+    "library": {
+      "daemons": [],
+      "copy": [
+        "README.md"
+      ],
+      "provisionWithJive": null
+    },
+    "abstract": {
+      "replacements": {
+        "example-provider": "kind"
+      }
+    }
+  }
+}

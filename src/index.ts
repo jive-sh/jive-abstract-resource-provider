@@ -1,0 +1,91 @@
+/**
+ * The public surface of `jive-abstract-resource-provider`: what every `jive-resource-provider-<kind>` package and
+ * `jive-abstract-connector` are written against.
+ *
+ * Safe to bundle into a Convex component or browser app: no CLI, Bun, or Node imports live here. The
+ * `jive-resource-provider` CLI is compiled separately from `src/entrypoints/jive-resource-provider.ts`.
+ */
+
+export {
+  isSafeId,
+  readSegmentedIdMetadata,
+  segmentedId,
+  type IdFormat,
+  type IdPart,
+  type ParsedId,
+  type SegmentedIdMetadata,
+} from "./internal/public/ids";
+
+export {
+  defineProvider,
+  defineResourceProvider,
+  defineResourceType,
+  resourceTypeNamed,
+  type ConnectionApi,
+  type ConnectorComponentApi,
+  type OperationArgs,
+  type OperationDefinition,
+  type ProviderComponentApi,
+  type ProviderDefinition,
+  type ResourceProviderDefinition,
+  type ResourceTypeApi,
+  type ResourceTypeDefinition,
+  type ResourceTypeRef,
+  type Shape,
+  type TypesOf,
+} from "./internal/public/provider";
+
+export {
+  caller,
+  connected,
+  connection,
+  credentialRequest,
+  disconnected,
+  ensuredOf,
+  exportedConnection,
+  grant,
+  importedConnection,
+  issued,
+  job,
+  listedOf,
+  missing,
+  offer,
+  passkeyApproval,
+  personNeeded,
+  refused,
+  resourceTypeRef,
+  systemRequest,
+  unavailable,
+} from "./internal/public/validators";
+
+export {
+  isConvexValidator,
+  SerializedObjectFieldSchema,
+  SerializedValidatorSchema,
+  serializeObjectField,
+  serializePropertyValidators,
+  serializeValidator,
+  type SerializedObjectField,
+  type SerializedValidator,
+} from "./internal/public/serializer";
+
+export {
+  expectedKindForPackageName,
+  extractResourceProviderManifest,
+  IdentifierSchema,
+  isResourceProviderDefinition,
+  KindSchema,
+  RESERVED_OPERATION_ARGUMENTS,
+  RESOURCE_PROVIDER_MANIFEST_KEY,
+  RESOURCE_PROVIDER_PACKAGE_PREFIX,
+  ResourceProviderManifestSchema,
+  SerializedIdArgumentSchema,
+  SerializedOperationSchema,
+  SerializedResourceTypeSchema,
+  STANDARD_CRUD_ACTIONS,
+  validateResourceProvider,
+  type ResourceProviderManifest,
+  type SerializedIdArgument,
+  type SerializedOperation,
+  type SerializedResourceType,
+} from "./internal/public/resource-provider-manifest";
