@@ -48,6 +48,8 @@ export const resourceRef = v.object({
   system: v.optional(v.string()),
   /** Parsed ID parts of the linked resource (e.g. `{ organization: "acme", name: "site" }`), when available. */
   parts: v.optional(v.record(v.string(), v.string())),
+  /** The system's own lasting id of the linked resource, where it has one (e.g. GitHub's numeric repository id). */
+  immutableId: v.optional(v.string()),
 });
 
 /** A {@link resourceRef} narrowed to one `<provider>.<resourceType>` pair, used for typed `setup` resource arguments. */
@@ -58,6 +60,7 @@ export const resourceRefOf = <const Provider extends string, const ResourceType 
     id: v.string(),
     system: v.optional(v.string()),
     parts: v.optional(v.record(v.string(), v.string())),
+    immutableId: v.optional(v.string()),
   });
 
 /** A resource type a connector's sign-in may request, with the provider's words for it and the permissions it brings. */

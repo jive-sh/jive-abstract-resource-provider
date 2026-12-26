@@ -20,7 +20,7 @@
     "provenance": true
   },
   "dependencies": {
-    "jive-abstract-resource-provider": "0.3.1"
+    "jive-abstract-resource-provider": "0.3.2"
   },
   "peerDependencies": {
     "convex": "^1.48.0",

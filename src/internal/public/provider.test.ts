@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { FunctionReference } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { Option, Result } from "effect";
+import { Option, Predicate, Record, Result } from "effect";
 import { isSafeId, segmentedId, type IdFormat, type ParsedId } from "./ids";
 import {
   defineProvider,
@@ -17,10 +17,11 @@ import {
   type ProviderDefinition,
   type ResourceProviderDefinition,
   type ResourceRef,
+  type ResourceRefOf,
   type SetupArgs,
 } from "./provider";
-import { serializePropertyValidators, serializeValidator } from "./serializer";
-import { ensuredOf, resourceRef, resourceRefOf, unavailable } from "./validators";
+import { serializeObjectField, serializePropertyValidators, serializeValidator, type SerializedValidator } from "./serializer";
+import { ensuredOf, grant, resourceRef, resourceRefOf, unavailable } from "./validators";
 
 const bucketId = segmentedId({
   parts: [
@@ -178,10 +179,53 @@ describe("provider DSL", () => {
         id: "jive-sh/jive",
         system: "github",
         parts: { organization: "jive-sh", name: "jive" },
+        immutableId: "123456789",
       },
       environment: "latest",
       workflowFile: "pipeline.yml",
     };
+    const _sampleSetupArgsWithoutImmutableId: PackageSetupArgs = {
+      repository: {
+        provider: "git-host",
+        resourceType: "repository",
+        id: "jive-sh/jive",
+      },
+      environment: "latest",
+    };
+
+    type IsAssignable<From, To> = [From] extends [To] ? true : false;
+    type RepoRef = ResourceRefOf<"git-host", "repository">;
+    const _refAcceptsWithoutImmutableId: IsAssignable<{ provider: string; resourceType: string; id: string }, ResourceRef> = true;
+    const _refAcceptsWithImmutableId: IsAssignable<{ provider: string; resourceType: string; id: string; immutableId: string }, ResourceRef> = true;
+    const _refRejectsNumberImmutableId: IsAssignable<{ provider: string; resourceType: string; id: string; immutableId: number }, ResourceRef> = false;
+    const _refRejectsBooleanImmutableId: IsAssignable<{ provider: string; resourceType: string; id: string; immutableId: boolean }, ResourceRef> = false;
+    const _refOfAcceptsWithoutImmutableId: IsAssignable<{ provider: "git-host"; resourceType: "repository"; id: string }, RepoRef> = true;
+    const _refOfAcceptsWithImmutableId: IsAssignable<{ provider: "git-host"; resourceType: "repository"; id: string; immutableId: string }, RepoRef> = true;
+    const _refOfRejectsNumberImmutableId: IsAssignable<{ provider: "git-host"; resourceType: "repository"; id: string; immutableId: number }, RepoRef> = false;
+    const _refOfRejectsBooleanImmutableId: IsAssignable<{ provider: "git-host"; resourceType: "repository"; id: string; immutableId: boolean }, RepoRef> =
+      false;
+    const _setupArgsIncludesOptionalStringImmutableId: IsAssignable<string, NonNullable<PackageSetupArgs["repository"]["immutableId"]>> = true;
+    const _setupArgsImmutableIdIsOnlyString: IsAssignable<NonNullable<PackageSetupArgs["repository"]["immutableId"]>, string> = true;
+    const _setupArgsRejectsNonStringImmutableId: IsAssignable<
+      { repository: { provider: "git-host"; resourceType: "repository"; id: string; immutableId: number }; environment: string },
+      PackageSetupArgs
+    > = false;
+    const _setupArgsMirrorIncludesOptionalImmutableId: IsAssignable<
+      {
+        repository: { provider: "git-host"; resourceType: "repository"; id: string };
+        mirror: { provider: "git-host"; resourceType: "repository"; id: string; immutableId: string };
+        environment: string;
+      },
+      PackageSetupArgs
+    > = true;
+    const _setupArgsMirrorRejectsNonStringImmutableId: IsAssignable<
+      {
+        repository: { provider: "git-host"; resourceType: "repository"; id: string };
+        mirror: { provider: "git-host"; resourceType: "repository"; id: string; immutableId: number };
+        environment: string;
+      },
+      PackageSetupArgs
+    > = false;
 
     const generatedSetupArgs = v.object({
       connection: v.string(),
@@ -214,58 +258,136 @@ describe("provider DSL", () => {
     expect(_assertConnection).toBe("connection");
     expect(_assertReturn.status).toBe("ready");
     expect(_assertGenericRef.provider).toBe("git-host");
+    expect(_sampleSetupArgsWithoutImmutableId.repository.id).toBe("jive-sh/jive");
+    expect([
+      _refAcceptsWithoutImmutableId,
+      _refAcceptsWithImmutableId,
+      _refOfAcceptsWithoutImmutableId,
+      _refOfAcceptsWithImmutableId,
+      _setupArgsIncludesOptionalStringImmutableId,
+      _setupArgsImmutableIdIsOnlyString,
+      _setupArgsMirrorIncludesOptionalImmutableId,
+    ]).toEqual([true, true, true, true, true, true, true]);
+    expect([
+      _refRejectsNumberImmutableId,
+      _refRejectsBooleanImmutableId,
+      _refOfRejectsNumberImmutableId,
+      _refOfRejectsBooleanImmutableId,
+      _setupArgsRejectsNonStringImmutableId,
+      _setupArgsMirrorRejectsNonStringImmutableId,
+    ]).toEqual([false, false, false, false, false, false]);
     expect(generatedSetupArgs.kind).toBe("object");
     expect(typeof _assertSetupMatchesCodegen).toBe("function");
     expect(typeof _assertMultiSetup).toBe("function");
   });
 
-  test("resourceRef, resourceRefOf, and setupArgValidators build canonical Convex validators", () => {
-    expect(serializeValidator(resourceRef, "resourceRef")).toEqual(
-      Result.succeed({
-        type: "object",
-        value: {
-          provider: { fieldType: { type: "string" }, optional: false },
-          resourceType: { fieldType: { type: "string" }, optional: false },
-          id: { fieldType: { type: "string" }, optional: false },
-          system: { fieldType: { type: "string" }, optional: true },
-          parts: {
-            fieldType: {
-              type: "record",
-              keys: { type: "string" },
-              values: { fieldType: { type: "string" }, optional: false },
-            },
-            optional: true,
-          },
-        },
-      }),
-    );
+  /** Evaluates a serialized Convex validator against a runtime value (object, record, string, literal). */
+  const matchesValidatorJson = (validator: SerializedValidator, value: unknown): boolean => {
+    switch (validator.type) {
+      case "string":
+        return typeof value === "string";
+      case "literal":
+        return Option.exists(Option.fromNullOr(validator.value), (expected) => value === expected);
+      case "record": {
+        if (!Predicate.isObject(value) || Array.isArray(value)) return false;
+        return Object.entries(value).every(([, entry]) => matchesValidatorJson(validator.values.fieldType, entry));
+      }
+      case "object": {
+        if (!Predicate.isObject(value) || Array.isArray(value)) return false;
+        const allowedKeys = new Set(Object.keys(validator.value));
+        for (const key of Object.keys(value)) {
+          if (!allowedKeys.has(key)) return false;
+        }
+        for (const [key, field] of Object.entries(validator.value)) {
+          const maybePresent = Record.get(value, key);
+          if (Option.isNone(maybePresent)) {
+            if (!field.optional) return false;
+            continue;
+          }
+          if (!matchesValidatorJson(field.fieldType, maybePresent.value)) return false;
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
 
-    expect(serializeValidator(resourceRefOf("git-host", "repository"), "repoRef")).toEqual(
-      Result.succeed({
-        type: "object",
-        value: {
-          provider: { fieldType: { type: "literal", value: "git-host" }, optional: false },
-          resourceType: { fieldType: { type: "literal", value: "repository" }, optional: false },
-          id: { fieldType: { type: "string" }, optional: false },
-          system: { fieldType: { type: "string" }, optional: true },
-          parts: {
-            fieldType: {
-              type: "record",
-              keys: { type: "string" },
-              values: { fieldType: { type: "string" }, optional: false },
-            },
-            optional: true,
+  test("resourceRef, resourceRefOf, and setupArgValidators build canonical Convex validators with optional immutableId", () => {
+    const serializedResourceRef = Result.getOrThrow(serializeValidator(resourceRef, "resourceRef"));
+    expect(serializedResourceRef).toEqual({
+      type: "object",
+      value: {
+        provider: { fieldType: { type: "string" }, optional: false },
+        resourceType: { fieldType: { type: "string" }, optional: false },
+        id: { fieldType: { type: "string" }, optional: false },
+        system: { fieldType: { type: "string" }, optional: true },
+        parts: {
+          fieldType: {
+            type: "record",
+            keys: { type: "string" },
+            values: { fieldType: { type: "string" }, optional: false },
           },
+          optional: true,
         },
-      }),
-    );
+        immutableId: { fieldType: { type: "string" }, optional: true },
+      },
+    });
+
+    const repoRefValidator = resourceRefOf("git-host", "repository");
+    const serializedRepoRef = Result.getOrThrow(serializeValidator(repoRefValidator, "repoRef"));
+    expect(serializedRepoRef).toEqual({
+      type: "object",
+      value: {
+        provider: { fieldType: { type: "literal", value: "git-host" }, optional: false },
+        resourceType: { fieldType: { type: "literal", value: "repository" }, optional: false },
+        id: { fieldType: { type: "string" }, optional: false },
+        system: { fieldType: { type: "string" }, optional: true },
+        parts: {
+          fieldType: {
+            type: "record",
+            keys: { type: "string" },
+            values: { fieldType: { type: "string" }, optional: false },
+          },
+          optional: true,
+        },
+        immutableId: { fieldType: { type: "string" }, optional: true },
+      },
+    });
+
+    // Matches grant.immutableId's exact validator shape (`v.optional(v.string())`).
+    const grantImmutableId = Result.getOrThrow(serializeObjectField(grant.fields.immutableId, "grant.immutableId"));
+    expect(Result.getOrThrow(serializeObjectField(resourceRef.fields.immutableId, "resourceRef.immutableId"))).toEqual(grantImmutableId);
+    expect(Result.getOrThrow(serializeObjectField(repoRefValidator.fields.immutableId, "repoRef.immutableId"))).toEqual(grantImmutableId);
+
+    const baseRef = { provider: "git-host", resourceType: "repository", id: "jive-sh/jive" };
+    const withImmutableId = { ...baseRef, immutableId: "123456789" };
+    const withAllOptionalFields = { ...withImmutableId, system: "github", parts: { organization: "jive-sh", name: "jive" } };
+    const withNullImmutableId: unknown = JSON.parse('{"provider":"git-host","resourceType":"repository","id":"jive-sh/jive","immutableId":null}');
+    const invalidImmutableIdCases: ReadonlyArray<{ readonly label: string; readonly value: unknown }> = [
+      { label: "number", value: { ...baseRef, immutableId: 123456789 } },
+      { label: "boolean", value: { ...baseRef, immutableId: true } },
+      { label: "object", value: { ...baseRef, immutableId: { id: "123" } } },
+      { label: "array", value: { ...baseRef, immutableId: ["123"] } },
+      { label: "null", value: withNullImmutableId },
+    ];
+
+    for (const validator of [serializedResourceRef, serializedRepoRef]) {
+      expect(matchesValidatorJson(validator, baseRef)).toBe(true);
+      expect(matchesValidatorJson(validator, withImmutableId)).toBe(true);
+      expect(matchesValidatorJson(validator, withAllOptionalFields)).toBe(true);
+      for (const { value } of invalidImmutableIdCases) {
+        expect(matchesValidatorJson(validator, value)).toBe(false);
+      }
+    }
 
     const setup = Option.getOrThrow(packageRegistry.resourceTypes.package.setup);
-    const serialized = Result.getOrThrow(serializePropertyValidators(setupArgValidators(setup), "setup.args"));
+    const setupValidators = setupArgValidators(setup);
+    const serialized = Result.getOrThrow(serializePropertyValidators(setupValidators, "setup.args"));
     expect(Object.keys(serialized).sort()).toEqual(["access", "environment", "mirror", "repository", "workflowFile"]);
     expect(serialized).toMatchObject({
-      repository: { optional: false },
-      mirror: { optional: true },
+      repository: { optional: false, fieldType: serializedRepoRef },
+      mirror: { optional: true, fieldType: serializedRepoRef },
       environment: { optional: false },
       workflowFile: { optional: true },
     });

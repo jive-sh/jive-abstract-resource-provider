@@ -118,9 +118,11 @@ defineResourceType({
 
 - `setup` is optional on `defineResourceType`: omitting it yields `setup: Option.none()` on `ResourceTypeDefinition`, keeps
   `ResourceTypeApi` unchanged (no `setup` action), and omits `"setup"` in the published `jive.resourceProvider` JSON.
-- Each entry in `resourceArguments` adds a typed `resourceRefOf(provider, resourceType)` argument (`{ provider,
-  resourceType, id, system?, parts? }`, wrapped in `v.optional(...)` when `optional: true`) to `ResourceTypeApi["setup"]`
-  and `setupArgValidators(setup)`.
+- Each entry in `resourceArguments` adds a typed `ResourceRef` / `resourceRefOf(provider, resourceType)` argument (`{ provider,
+  resourceType, id, system?, parts?, immutableId? }`, wrapped in `v.optional(...)` when `optional: true`) to
+  `ResourceTypeApi["setup"]` and `setupArgValidators(setup)`. Optional `immutableId` carries the linked resource's
+  lasting system-assigned ID (where the system provides one, such as GitHub's numeric repository ID) so cross-resource
+  `setup` actions can bind ownership without relying only on mutable names.
 - `extractResourceProviderManifest` serializes `setup` into `jive.resourceProvider.resourceTypes[*].setup` (and
   `serializeSetup` produces the same decoded `SerializedSetup` for `jive-abstract-connector`'s `connection.schema`) so
   `jive-abstract-organization` can validate wired resource pairs and invoke `setup` generically on deploy.
