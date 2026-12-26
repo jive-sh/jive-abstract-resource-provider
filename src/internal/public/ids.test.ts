@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Option } from "effect";
-import { getSegmentedIdMetadata, isSafeId, segmentedId, type IdPart } from "./ids";
+import { getSegmentedIdExample, getSegmentedIdMetadata, isSafeId, segmentedId, segmentedIdWithExample, type IdPart } from "./ids";
 
 describe("isSafeId", () => {
   test.each([
@@ -20,6 +20,34 @@ describe("isSafeId", () => {
     { label: "part containing slash", parsed: { id: "acme/site", reach: "acme", parts: { org: "ac/me", repo: "site" } }, expected: false },
   ])("$label -> $expected", ({ parsed, expected }) => {
     expect(isSafeId(parsed)).toBe(expected);
+  });
+});
+
+describe("segmentedIdWithExample", () => {
+  const format = {
+    parts: [
+      { name: "team", allowed: /^[a-z]+$/ },
+      { name: "key", allowed: /^k-[0-9]{4}$/ },
+    ],
+    ignoresCase: true,
+    reach: "team",
+  } as const;
+  const example = { team: "acme", key: "k-0001" };
+
+  test("reads ids as segmentedId does, and keeps the example out of sight", () => {
+    const [plain, exemplified] = [segmentedId(format), segmentedIdWithExample({ ...format, example })];
+    for (const text of ["acme/k-1234", "acme/k-12", "acme/*", "*", "acme", "acme/k-1234/x"]) expect(exemplified.parseId(text)).toEqual(plain.parseId(text));
+    expect(exemplified.fromParts(example)).toEqual(plain.fromParts(example));
+    expect(getSegmentedIdMetadata(exemplified)).toEqual(getSegmentedIdMetadata(plain));
+    expect(Object.keys(exemplified)).toEqual(Object.keys(plain));
+    expect(getSegmentedIdExample(exemplified)).toEqual(Option.some(example));
+    expect(getSegmentedIdExample(plain)).toEqual(Option.none());
+  });
+
+  test("refuses an example that is no id of the format", () => {
+    expect(() => segmentedIdWithExample({ ...format, example: { team: "acme", key: "*" } })).toThrow(
+      'the example {"team":"acme","key":"*"} is no id of its own format',
+    );
   });
 });
 

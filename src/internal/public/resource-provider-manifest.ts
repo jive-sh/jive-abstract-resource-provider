@@ -1,5 +1,5 @@
 import { Array as Arr, Equal, Option, Predicate, Record, Result, Schema } from "effect";
-import { getSegmentedIdMetadata, isSafeId, matchesWhole, type IdFormat, type ParsedId, type SegmentedIdMetadata } from "./ids";
+import { getSegmentedIdExample, getSegmentedIdMetadata, isSafeId, matchesWhole, type IdFormat, type ParsedId, type SegmentedIdMetadata } from "./ids";
 import type { OperationDefinition, ResourceProviderDefinition, ResourceTypeDefinition, SetupDefinition } from "./provider";
 import {
   isConvexValidator,
@@ -349,6 +349,7 @@ const SAMPLE_CANDIDATES = [
   "AB",
   "A1",
   "00000000-0000-0000-0000-000000000000",
+  "@acme",
 ] as const;
 
 /** Every single printable safe ASCII character and short repeats of it, for narrow single-character and digit patterns. */
@@ -370,12 +371,23 @@ interface Checked {
 const isIdFormat = (value: unknown): value is IdFormat =>
   Predicate.isObject(value) && typeof value["parseId"] === "function" && typeof value["fromParts"] === "function";
 
-/** Checks a `segmentedId` format on an id made of valid samples: each unsafe text in place of one part, then a round trip. */
+/**
+ * Checks a `segmentedId` format on an id made of valid samples: each unsafe text in place of one part, then a round trip.
+ * The samples are the format's own example, or else texts its patterns fit. A part with neither is a problem of its own,
+ * since nothing here would show what the format lets through.
+ */
 const checkSegmentedId = (input: Checked & { readonly format: IdFormat; readonly metadata: SegmentedIdMetadata }): void => {
   const { format, metadata, label, problems } = input;
-  const maybeSamples = Option.all(metadata.parts.map(({ name, allowed }) => Option.map(findSampleForRegex(allowed), (text) => ({ name, text }))));
-  if (Option.isNone(maybeSamples)) return;
-  const samples = maybeSamples.value;
+  const maybeExample = getSegmentedIdExample(format);
+  const maybeSampleOf = ({ name, allowed }: SegmentedIdMetadata["parts"][number]) =>
+    Option.match(maybeExample, { onNone: () => findSampleForRegex(allowed), onSome: (example) => Record.get(example, name) });
+  const samples = metadata.parts.flatMap((part) => Option.toArray(Option.map(maybeSampleOf(part), (text) => ({ name: part.name, text }))));
+  for (const { name, allowed } of metadata.parts.filter((part) => Option.isNone(maybeSampleOf(part)))) {
+    problems.push(
+      `${label} can't be checked: no sample fits the pattern ${allowed} of its part "${name}"; define it with segmentedIdWithExample, which takes an example`,
+    );
+  }
+  if (samples.length < metadata.parts.length) return;
   const validParts = Object.fromEntries(samples.map(({ name, text }) => [name, text]));
 
   for (const { name: part } of metadata.parts) {

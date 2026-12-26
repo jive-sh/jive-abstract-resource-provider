@@ -6,7 +6,18 @@
  * `jive-resource-provider` CLI is compiled separately from `src/entrypoints/jive-resource-provider.ts`.
  */
 
-export { getSegmentedIdMetadata, isSafeId, segmentedId, type IdFormat, type IdPart, type ParsedId, type SegmentedIdMetadata } from "./internal/public/ids";
+export {
+  getSegmentedIdExample,
+  getSegmentedIdMetadata,
+  isSafeId,
+  segmentedId,
+  segmentedIdWithExample,
+  type IdFormat,
+  type IdPart,
+  type ParsedId,
+  type SegmentedIdInput,
+  type SegmentedIdMetadata,
+} from "./internal/public/ids";
 
 export {
   defineProvider,

@@ -3,7 +3,7 @@ import { v } from "convex/values";
 import { Option, Result, Schema } from "effect";
 import { resourceProvider as sampleProvider } from "../../template/src/index";
 import samplePackageJson from "../../template/package.json";
-import { segmentedId, type IdFormat } from "./ids";
+import { segmentedId, segmentedIdWithExample, type IdFormat } from "./ids";
 import { defineResourceProvider, defineResourceType, OPERATION_DEFAULTS, SETUP_DEFAULTS } from "./provider";
 import {
   ArgumentNameSchema,
@@ -447,6 +447,36 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
       },
     ])("a segmentedId with $name is refused", ({ parts, reach, problems }) => {
       expect(refused(segmentedId({ parts, ignoresCase: false, reach }))).toEqual(problems);
+    });
+
+    const HEX = /^prefix-[0-9a-f]{12}$/;
+    const hidden = {
+      parts: [
+        { name: "name", allowed: /^[a-z]+$/ },
+        { name: "key", allowed: HEX },
+      ],
+      ignoresCase: false,
+      reach: "name",
+    } as const;
+
+    test("a segmentedId with a part no sample fits is refused, naming the part", () => {
+      expect(refused(segmentedId(hidden))).toEqual([
+        `${P}.id can't be checked: no sample fits the pattern ${HEX} of its part "key"; define it with segmentedIdWithExample, which takes an example`,
+      ]);
+    });
+
+    test("one that gives an example is checked on it", () => {
+      const withExample = segmentedIdWithExample({ ...hidden, example: { name: "acme", key: "prefix-0123456789ab" } });
+      const named = { ...provider, resourceTypes: { ...provider.resourceTypes, monitor: { ...monitor, id: withExample } } };
+      expect(extract({ observability: named })).toHaveProperty("_tag", "Success");
+      // The same format, reading an id with a part that holds a "*".
+      const example = Symbol.for("jive.resourceProvider.segmentedIdExample");
+      const careless = {
+        ...withExample,
+        parseId: (text: string) => (text === "acme/*" ? withExample.parseId("acme/prefix-0123456789ab") : withExample.parseId(text)),
+      };
+      for (const key of [METADATA, example]) Object.defineProperty(careless, key, { value: Reflect.get(withExample, key) });
+      expect(refused(careless)).toEqual([`${P}.id.parseId("acme/*") accepted unsafe value "*" for part "key"`]);
     });
 
     test("a segmentedId that names a part twice is refused", () => {

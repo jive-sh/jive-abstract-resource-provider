@@ -54,15 +54,21 @@ export const isSafeId = ({ id, reach, parts }: ParsedId): boolean => {
 /** Whether a pattern matches the whole text, whatever alternatives the pattern has. */
 export const matchesWhole = (allowed: RegExp, text: string): boolean => Option.exists(Option.fromNullOr(allowed.exec(text)), ([matched]) => matched === text);
 
-/** Ids of a fixed number of "/"-separated parts, each matching its own pattern: "acme/site". */
-export const segmentedId = <const Part extends string>(format: {
+/** How ids of a fixed number of "/"-separated parts are written. */
+export interface SegmentedIdInput<Part extends string> {
   /** In order, each with the names the system allows: anchored, and never matching "/". */
   readonly parts: ReadonlyArray<IdPart<Part>>;
   /** Whether the system takes two spellings that differ only in case for one name. */
   readonly ignoresCase: boolean;
   /** The part a connection's reach names. */
   readonly reach: Part;
-}): IdFormat<Part> => {
+}
+
+/**
+ * Ids of a fixed number of "/"-separated parts, each matching its own pattern: "acme/site". The build checks the format on
+ * samples of its own, and refuses one whose pattern fits none of them: `segmentedIdWithExample` takes one that does.
+ */
+export const segmentedId = <const Part extends string>(format: SegmentedIdInput<Part>): IdFormat<Part> => {
   for (const { name, allowed } of format.parts) {
     if (!allowed.source.startsWith("^") || !allowed.source.endsWith("$") || /[gymsuv]/.test(allowed.flags)) {
       throw new Error(`the pattern of the id part "${name}" must be ^…$ and have no flag but i`);
@@ -98,4 +104,23 @@ export const segmentedId = <const Part extends string>(format: {
     enumerable: false,
   });
   return idFormat;
+};
+
+const SEGMENTED_ID_EXAMPLE = Symbol.for("jive.resourceProvider.segmentedIdExample");
+
+/** The example `segmentedIdWithExample` was given, by part; none for a format made any other way. */
+export const getSegmentedIdExample = (format: IdFormat): Option.Option<Readonly<Record<string, string>>> =>
+  Option.liftPredicate(Reflect.get(format, SEGMENTED_ID_EXAMPLE), Schema.is(Schema.Record(Schema.String, Schema.String)));
+
+/**
+ * A `segmentedId` with an id of its kind, which the build checks it on in place of its own samples. For a part whose names
+ * are none a sample could guess, such as one with a fixed prefix.
+ */
+export const segmentedIdWithExample = <const Part extends string>(
+  input: SegmentedIdInput<Part> & { readonly example: Readonly<Record<NoInfer<Part>, string>> },
+): IdFormat<Part> => {
+  const { example, ...format } = input;
+  const idFormat = segmentedId(format);
+  if (Option.isNone(idFormat.fromParts(example))) throw new Error(`the example ${JSON.stringify(example)} is no id of its own format`);
+  return Object.defineProperty(idFormat, SEGMENTED_ID_EXAMPLE, { value: example, enumerable: false });
 };
