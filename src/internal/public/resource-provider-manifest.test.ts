@@ -8,7 +8,9 @@ import { defineResourceProvider, defineResourceType, type ResourceProviderDefini
 import {
   expectedKindForPackageName,
   extractResourceProviderManifest,
+  isValidResourceTypeName,
   ResourceProviderManifestSchema,
+  ResourceTypeNameSchema,
   validateResourceProvider,
 } from "./resource-provider-manifest";
 
@@ -334,6 +336,524 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     expect(Result.isFailure(result)).toBe(true);
     if (Result.isFailure(result)) {
       expect(result.failure.join("\n")).toContain("accepted an unsafe id");
+    }
+  });
+
+  test("accepts JS reserved words like 'package' as resourceTypes keys while keeping module/export/operation restrictions", () => {
+    const orgId = segmentedId({
+      parts: [{ name: "organization", allowed: /^[a-z0-9-]+$/ }],
+      ignoresCase: false,
+      reach: "organization",
+    });
+    const packageId = segmentedId({
+      parts: [
+        { name: "organization", allowed: /^[a-z0-9-]+$/ },
+        { name: "name", allowed: /^[a-z0-9._-]+$/ },
+      ],
+      ignoresCase: false,
+      reach: "organization",
+    });
+
+    const packageRegistry = defineResourceProvider({
+      kind: "package-registry",
+      resourceTypes: {
+        organization: defineResourceType({
+          module: "organizations",
+          label: "Organizations",
+          description: "Registry organizations",
+          spec: v.object({ organization: v.string() }),
+          resource: v.object({ id: v.string(), organization: v.string() }),
+          changes: v.object({}),
+          parent: v.object({}),
+          id: orgId,
+          createdIn: { id: orgId, read: orgId.ofParts, write: (_s, { parts }) => ({ organization: parts["organization"]! }) },
+          listedIn: { id: null, read: () => "everything", write: (p) => p },
+          idAfter: () => "unchanged",
+          permissions: ["read"],
+          requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
+          operations: {},
+        }),
+        package: defineResourceType({
+          module: "packages",
+          label: "Packages",
+          description: "Published packages",
+          spec: v.object({ organization: v.string(), name: v.string() }),
+          resource: v.object({ id: v.string(), organization: v.string(), name: v.string() }),
+          changes: v.object({}),
+          parent: v.object({ organization: v.string() }),
+          id: packageId,
+          createdIn: { id: orgId, read: ({ organization }) => orgId.ofParts({ organization }), write: (spec, { parts }) => ({ ...spec, organization: parts["organization"]! }) },
+          listedIn: { id: orgId, read: ({ organization }) => orgId.ofParts({ organization }), write: (_p, { parts }) => ({ organization: parts["organization"]! }) },
+          idAfter: () => "unchanged",
+          permissions: ["read", "publish"],
+          requires: { create: "publish", get: "read", list: "read", update: "publish", remove: "publish" },
+          operations: {
+            deprecate: {
+              requires: "publish",
+              args: { replacementPackage: v.optional(v.string()) },
+              idArguments: [{ argument: "replacementPackage", resourceType: "package", permission: "read" }],
+              returns: v.object({ ok: v.boolean() }),
+            },
+          },
+        }),
+      },
+    });
+
+    const validated = validateResourceProvider({
+      provider: packageRegistry,
+      exportName: "packageRegistry",
+      packageName: "jive-resource-provider-package-registry",
+    });
+    expect(Result.isSuccess(validated)).toBe(true);
+    if (Result.isFailure(validated)) return;
+
+    const extracted = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-package-registry",
+      entry: { packageRegistry },
+    });
+    expect(Result.isSuccess(extracted)).toBe(true);
+    if (Result.isFailure(extracted)) return;
+
+    expect(extracted.success.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([
+      { name: "organization", module: "organizations" },
+      { name: "package", module: "packages" },
+    ]);
+    expect(() => Schema.decodeUnknownSync(ResourceProviderManifestSchema)(extracted.success)).not.toThrow();
+  });
+
+  test.each([
+    { name: "package", valid: true },
+    { name: "class", valid: true },
+    { name: "default", valid: true },
+    { name: "import", valid: true },
+    { name: "monitor_1", valid: true },
+    { name: "$item", valid: true },
+    { name: "my-package", valid: false },
+    { name: "my package", valid: false },
+    { name: "1package", valid: false },
+    { name: "", valid: false },
+    { name: "__proto__", valid: false },
+    { name: "constructor", valid: false },
+    { name: "prototype", valid: false },
+  ])("ResourceTypeNameSchema & isValidResourceTypeName handle $name -> $valid", ({ name, valid }) => {
+    expect(isValidResourceTypeName(name)).toBe(valid);
+    const decoded = Schema.decodeUnknownResult(ResourceTypeNameSchema)(name);
+    expect(Result.isSuccess(decoded)).toBe(valid);
+
+    const base = makeValidObservabilityProvider();
+    const resourceTypes: Record<string, (typeof base.resourceTypes)[string]> = {};
+    Object.defineProperty(resourceTypes, name, {
+      value: base.resourceTypes["project"]!,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    const result = validateResourceProvider({
+      provider: { ...base, resourceTypes },
+      exportName: "observability",
+      packageName: "jive-resource-provider-observability",
+    });
+    expect(Result.isSuccess(result)).toBe(valid);
+  });
+
+  test("still rejects reserved JS keywords for exportName, module, and operationName", () => {
+    const base = makeValidObservabilityProvider();
+
+    const reservedExport = validateResourceProvider({
+      provider: base,
+      exportName: "package",
+      packageName: "jive-resource-provider-observability",
+    });
+    expect(Result.isFailure(reservedExport)).toBe(true);
+    if (Result.isFailure(reservedExport)) {
+      expect(reservedExport.failure.join("\n")).toContain("non-reserved JavaScript identifier");
+    }
+
+    const reservedModule = validateResourceProvider({
+      provider: {
+        ...base,
+        resourceTypes: {
+          project: { ...base.resourceTypes["project"]!, module: "package" },
+        },
+      },
+      exportName: "observability",
+      packageName: "jive-resource-provider-observability",
+    });
+    expect(Result.isFailure(reservedModule)).toBe(true);
+    if (Result.isFailure(reservedModule)) {
+      expect(reservedModule.failure.join("\n")).toContain("non-reserved JavaScript identifier");
+    }
+
+    const reservedOperation = validateResourceProvider({
+      provider: {
+        ...base,
+        resourceTypes: {
+          project: {
+            ...base.resourceTypes["project"]!,
+            operations: {
+              class: { args: {}, returns: v.null(), requires: "read" },
+            },
+          },
+        },
+      },
+      exportName: "observability",
+      packageName: "jive-resource-provider-observability",
+    });
+    expect(Result.isFailure(reservedOperation)).toBe(true);
+    if (Result.isFailure(reservedOperation)) {
+      expect(reservedOperation.failure.join("\n")).toContain("non-reserved JavaScript identifier");
+    }
+
+    const validManifest = validateResourceProvider({
+      provider: base,
+      exportName: "observability",
+      packageName: "jive-resource-provider-observability",
+    });
+    expect(Result.isSuccess(validManifest)).toBe(true);
+    if (Result.isFailure(validManifest)) return;
+
+    expect(Result.isFailure(Schema.decodeUnknownResult(ResourceProviderManifestSchema)({
+      ...validManifest.success,
+      exportName: "package",
+    }))).toBe(true);
+
+    expect(Result.isFailure(Schema.decodeUnknownResult(ResourceProviderManifestSchema)({
+      ...validManifest.success,
+      resourceTypes: [
+        { ...validManifest.success.resourceTypes[0]!, module: "package" },
+      ],
+    }))).toBe(true);
+
+    expect(Result.isFailure(Schema.decodeUnknownResult(ResourceProviderManifestSchema)({
+      ...validManifest.success,
+      resourceTypes: [
+        {
+          ...validManifest.success.resourceTypes[0]!,
+          operations: [{
+            name: "class",
+            requires: "read",
+            idArguments: [],
+            args: {},
+            returns: { type: "null" },
+          }],
+        },
+      ],
+    }))).toBe(true);
+  });
+});
+
+describe("extractResourceProviderManifest multi-export strict-superset resolution", () => {
+  const serverId = segmentedId({
+    parts: [{ name: "server", allowed: /^[a-z0-9-]+$/ }],
+    ignoresCase: false,
+    reach: "server",
+  });
+
+  const deploymentId = segmentedId({
+    parts: [
+      { name: "server", allowed: /^[a-z0-9-]+$/ },
+      { name: "deployment", allowed: /^[a-z0-9-]+$/ },
+    ],
+    ignoresCase: false,
+    reach: "server",
+  });
+
+  const volumeId = segmentedId({
+    parts: [
+      { name: "server", allowed: /^[a-z0-9-]+$/ },
+      { name: "volume", allowed: /^[a-z0-9-]+$/ },
+    ],
+    ignoresCase: false,
+    reach: "server",
+  });
+
+  const makeServerType = (overrides?: {
+    readonly label?: string;
+    readonly reversedSpecFieldOrder?: boolean;
+  }) =>
+    defineResourceType({
+      module: "servers",
+      label: overrides?.label ?? "Servers",
+      description: "Backend host servers",
+      spec: overrides?.reversedSpecFieldOrder
+        ? v.object({ region: v.string(), server: v.string() })
+        : v.object({ server: v.string(), region: v.string() }),
+      resource: v.object({ id: v.string(), server: v.string(), region: v.string() }),
+      changes: v.object({}),
+      parent: v.object({}),
+      id: serverId,
+      createdIn: {
+        id: serverId,
+        read: ({ server }) => serverId.ofParts({ server }),
+        write: (spec, { parts }) => ({ ...spec, server: parts["server"]! }),
+      },
+      listedIn: { id: null, read: () => "everything", write: (p) => p },
+      idAfter: () => "unchanged",
+      permissions: ["read", "write"],
+      requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+      operations: {},
+    });
+
+  const makeDeploymentType = () =>
+    defineResourceType({
+      module: "deployments",
+      label: "Deployments",
+      description: "Server deployments",
+      spec: v.object({ server: v.string(), deployment: v.string() }),
+      resource: v.object({ id: v.string(), server: v.string(), deployment: v.string() }),
+      changes: v.object({}),
+      parent: v.object({ server: v.string() }),
+      id: deploymentId,
+      createdIn: {
+        id: serverId,
+        read: ({ server }) => serverId.ofParts({ server }),
+        write: (spec, { parts }) => ({ ...spec, server: parts["server"]! }),
+      },
+      listedIn: {
+        id: serverId,
+        read: ({ server }) => serverId.ofParts({ server }),
+        write: (_p, { parts }) => ({ server: parts["server"]! }),
+      },
+      idAfter: () => "unchanged",
+      permissions: ["read", "deploy"],
+      requires: { create: "deploy", get: "read", list: "read", update: "deploy", remove: "deploy" },
+      operations: {},
+    });
+
+  const makeVolumeType = () =>
+    defineResourceType({
+      module: "volumes",
+      label: "Volumes",
+      description: "Attached volumes",
+      spec: v.object({ server: v.string(), volume: v.string() }),
+      resource: v.object({ id: v.string(), server: v.string(), volume: v.string() }),
+      changes: v.object({}),
+      parent: v.object({ server: v.string() }),
+      id: volumeId,
+      createdIn: {
+        id: serverId,
+        read: ({ server }) => serverId.ofParts({ server }),
+        write: (spec, { parts }) => ({ ...spec, server: parts["server"]! }),
+      },
+      listedIn: {
+        id: serverId,
+        read: ({ server }) => serverId.ofParts({ server }),
+        write: (_p, { parts }) => ({ server: parts["server"]! }),
+      },
+      idAfter: () => "unchanged",
+      permissions: ["read", "write"],
+      requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+      operations: {},
+    });
+
+  test("succeeds for a valid base + strict-superset variant and emits the superset manifest", () => {
+    const server = makeServerType();
+    const deployment = makeDeploymentType();
+
+    const backendHost = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { server },
+    });
+    const backendHostWithDeployments = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { server, deployment },
+    });
+
+    const result = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: { backendHost, backendHostWithDeployments },
+    });
+    expect(Result.isSuccess(result)).toBe(true);
+    if (Result.isFailure(result)) return;
+
+    expect(result.success.kind).toBe("backend-host");
+    expect(result.success.exportName).toBe("backendHostWithDeployments");
+    expect(result.success.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([
+      { name: "server", module: "servers" },
+      { name: "deployment", module: "deployments" },
+    ]);
+    expect(() => Schema.decodeUnknownSync(ResourceProviderManifestSchema)(result.success)).not.toThrow();
+  });
+
+  test("treats deep-JSON-equal overlapping resource types as matching even with different object key order", () => {
+    const backendHost = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { server: makeServerType({ reversedSpecFieldOrder: false }) },
+    });
+    const backendHostWithDeployments = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: {
+        server: makeServerType({ reversedSpecFieldOrder: true }),
+        deployment: makeDeploymentType(),
+      },
+    });
+
+    const result = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: { backendHost, backendHostWithDeployments },
+    });
+    expect(Result.isSuccess(result)).toBe(true);
+    if (Result.isSuccess(result)) {
+      expect(result.success.exportName).toBe("backendHostWithDeployments");
+    }
+  });
+
+  test("fails when overlapping resource type definitions conflict", () => {
+    const backendHost = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { server: makeServerType({ label: "Servers" }) },
+    });
+    const backendHostWithDeployments = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: {
+        server: makeServerType({ label: "Compute Servers" }),
+        deployment: makeDeploymentType(),
+      },
+    });
+
+    const result = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: { backendHost, backendHostWithDeployments },
+    });
+    expect(Result.isFailure(result)).toBe(true);
+    if (Result.isFailure(result)) {
+      const message = result.failure.join("\n");
+      expect(message).toContain("resourceTypes.server");
+      expect(message).toContain("backendHost");
+      expect(message).toContain("backendHostWithDeployments");
+      expect(message).toContain("conflicts");
+    }
+  });
+
+  test("fails on disjoint or partially overlapping multi-exports with no strict superset", () => {
+    const serverOnly = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { server: makeServerType() },
+    });
+    const deploymentOnly = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { deployment: makeDeploymentType() },
+    });
+
+    const disjoint = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: { serverOnly, deploymentOnly },
+    });
+    expect(Result.isFailure(disjoint)).toBe(true);
+    if (Result.isFailure(disjoint)) {
+      const message = disjoint.failure.join("\n");
+      expect(message).toContain("no unique strict superset");
+      expect(message).toContain("serverOnly");
+      expect(message).toContain("deploymentOnly");
+    }
+
+    const withVolumes = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { server: makeServerType(), volume: makeVolumeType() },
+    });
+    const withDeployments = defineResourceProvider({
+      kind: "backend-host",
+      resourceTypes: { server: makeServerType(), deployment: makeDeploymentType() },
+    });
+
+    const partial = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: { withVolumes, withDeployments },
+    });
+    expect(Result.isFailure(partial)).toBe(true);
+    if (Result.isFailure(partial)) {
+      expect(partial.failure.join("\n")).toContain("no unique strict superset");
+    }
+  });
+
+  test("fails on duplicate identical-key exports", () => {
+    const server = makeServerType();
+    const deployment = makeDeploymentType();
+
+    const duplicateSingle = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: {
+        backendHostA: defineResourceProvider({ kind: "backend-host", resourceTypes: { server } }),
+        backendHostB: defineResourceProvider({ kind: "backend-host", resourceTypes: { server } }),
+      },
+    });
+    expect(Result.isFailure(duplicateSingle)).toBe(true);
+    if (Result.isFailure(duplicateSingle)) {
+      const message = duplicateSingle.failure.join("\n");
+      expect(message).toContain("identical largest resourceTypes keys");
+      expect(message).toContain("backendHostA");
+      expect(message).toContain("backendHostB");
+    }
+
+    const duplicateTop = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: {
+        backendHost: defineResourceProvider({ kind: "backend-host", resourceTypes: { server } }),
+        backendHostFullA: defineResourceProvider({ kind: "backend-host", resourceTypes: { server, deployment } }),
+        backendHostFullB: defineResourceProvider({ kind: "backend-host", resourceTypes: { server, deployment } }),
+      },
+    });
+    expect(Result.isFailure(duplicateTop)).toBe(true);
+    if (Result.isFailure(duplicateTop)) {
+      const message = duplicateTop.failure.join("\n");
+      expect(message).toContain("identical largest resourceTypes keys");
+      expect(message).toContain("backendHostFullA");
+      expect(message).toContain("backendHostFullB");
+    }
+  });
+
+  test("fails when exports have differing kind values or any export fails contract validation", () => {
+    const server = makeServerType();
+    const deployment = makeDeploymentType();
+
+    const wrongSupersetKind = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: {
+        backendHost: defineResourceProvider({ kind: "backend-host", resourceTypes: { server } }),
+        otherHost: defineResourceProvider({ kind: "other-host", resourceTypes: { server, deployment } }),
+      },
+    });
+    expect(Result.isFailure(wrongSupersetKind)).toBe(true);
+    if (Result.isFailure(wrongSupersetKind)) {
+      const message = wrongSupersetKind.failure.join("\n");
+      expect(message).toContain('export "otherHost"');
+      expect(message).toContain('requires kind "backend-host"');
+    }
+
+    const wrongSubsetKind = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: {
+        otherHost: defineResourceProvider({ kind: "other-host", resourceTypes: { server } }),
+        backendHostWithDeployments: defineResourceProvider({ kind: "backend-host", resourceTypes: { server, deployment } }),
+      },
+    });
+    expect(Result.isFailure(wrongSubsetKind)).toBe(true);
+    if (Result.isFailure(wrongSubsetKind)) {
+      const message = wrongSubsetKind.failure.join("\n");
+      expect(message).toContain('export "otherHost"');
+      expect(message).toContain('requires kind "backend-host"');
+    }
+
+    const invalidSubsetContract = extractResourceProviderManifest({
+      packageName: "jive-resource-provider-backend-host",
+      entry: {
+        brokenBase: defineResourceProvider({
+          kind: "backend-host",
+          resourceTypes: {
+            server: {
+              ...server,
+              requires: { create: "nonexistent", get: "read", list: "read", update: "write", remove: "write" },
+            },
+          },
+        }),
+        backendHostWithDeployments: defineResourceProvider({ kind: "backend-host", resourceTypes: { server, deployment } }),
+      },
+    });
+    expect(Result.isFailure(invalidSubsetContract)).toBe(true);
+    if (Result.isFailure(invalidSubsetContract)) {
+      const message = invalidSubsetContract.failure.join("\n");
+      expect(message).toContain('export "brokenBase"');
+      expect(message).toContain("nonexistent");
     }
   });
 });

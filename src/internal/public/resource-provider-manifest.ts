@@ -55,6 +55,17 @@ const JS_RESERVED_WORDS = new Set([
 ]);
 
 const RESERVED_MODULE_NAMES = new Set(["connection"]);
+const UNSAFE_PROPERTY_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+
+const resourceTypeNameError = (value: string): string | undefined => {
+  if (!IDENTIFIER_PATTERN.test(value)) {
+    return `must be a valid property-key identifier matching ${IDENTIFIER_PATTERN.source}`;
+  }
+  if (UNSAFE_PROPERTY_NAMES.has(value)) {
+    return "cannot be a reserved Object property name";
+  }
+  return undefined;
+};
 
 export const KindSchema = Schema.String.check(Schema.isPattern(KIND_PATTERN)).annotate({
   description: 'A resource provider kind in lowercase kebab-case, e.g. "observability" or "object-store".',
@@ -66,6 +77,15 @@ export const IdentifierSchema = Schema.String.check(
     JS_RESERVED_WORDS.has(value) ? `"${value}" is a reserved JavaScript keyword` : undefined,
   ),
 );
+
+export const ResourceTypeNameSchema = Schema.String.check(
+  Schema.isPattern(IDENTIFIER_PATTERN),
+  Schema.makeFilter((value: string) =>
+    UNSAFE_PROPERTY_NAMES.has(value) ? `"${value}" is a reserved Object property name` : undefined,
+  ),
+).annotate({
+  description: 'A resource type name matching JavaScript property-key identifier syntax (e.g. "package" or "monitor"); reserved JavaScript keywords are allowed, while Object prototype property names ("__proto__", "constructor", "prototype") are rejected.',
+});
 
 export const SerializedIdArgumentSchema = Schema.Struct({
   argument: Schema.NonEmptyString,
@@ -85,7 +105,7 @@ export const SerializedOperationSchema = Schema.Struct({
 export type SerializedOperation = typeof SerializedOperationSchema.Type;
 
 export const SerializedResourceTypeSchema = Schema.Struct({
-  name: IdentifierSchema,
+  name: ResourceTypeNameSchema,
   module: IdentifierSchema,
   label: Schema.NonEmptyString,
   description: Schema.NonEmptyString,
@@ -119,6 +139,10 @@ const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
 
 const isValidIdentifier = (value: unknown): value is string =>
   typeof value === "string" && IDENTIFIER_PATTERN.test(value) && !JS_RESERVED_WORDS.has(value);
+
+/** Checks whether a value is a valid resource type key (property-key identifier, excluding Object prototype keys). */
+export const isValidResourceTypeName = (value: unknown): value is string =>
+  typeof value === "string" && resourceTypeNameError(value) === undefined;
 
 /** Checks whether an exported value has the top-level shape of a `ResourceProviderDefinition`. */
 export const isResourceProviderDefinition = (value: unknown): value is ResourceProviderDefinition =>
@@ -419,8 +443,9 @@ export const validateResourceProvider = (input: {
 
   for (const [typeName, rawType] of rawTypes) {
     const prefix = `resourceTypes.${typeName}`;
-    if (!isValidIdentifier(typeName)) {
-      problems.push(`${prefix} key ${JSON.stringify(typeName)} must be a valid non-reserved JavaScript identifier`);
+    const typeNameError = resourceTypeNameError(typeName);
+    if (typeNameError !== undefined) {
+      problems.push(`${prefix} key ${JSON.stringify(typeName)} ${typeNameError}`);
     }
     if (!isRecord(rawType)) {
       problems.push(`${prefix} must be a ResourceTypeDefinition object`);
@@ -666,9 +691,42 @@ export const validateResourceProvider = (input: {
   );
 };
 
+const deepJsonEqual = (a: unknown, b: unknown): boolean => {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, index) => deepJsonEqual(item, b[index]));
+  }
+  if (typeof a === "object") {
+    const aRecord = a as Readonly<Record<string, unknown>>;
+    const bRecord = b as Readonly<Record<string, unknown>>;
+    const aKeys = Object.keys(aRecord).filter((key) => aRecord[key] !== undefined);
+    const bKeys = Object.keys(bRecord).filter((key) => bRecord[key] !== undefined);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every(
+      (key) => Object.hasOwn(bRecord, key) && bRecord[key] !== undefined && deepJsonEqual(aRecord[key], bRecord[key]),
+    );
+  }
+  return false;
+};
+
+const isStrictSupersetOf = (supersetKeys: ReadonlySet<string>, subsetKeys: ReadonlySet<string>): boolean => {
+  if (supersetKeys.size <= subsetKeys.size) return false;
+  for (const key of subsetKeys) {
+    if (!supersetKeys.has(key)) return false;
+  }
+  return true;
+};
+
 /**
- * Discovers the single `ResourceProviderDefinition` export from a built provider's module namespace, validates it
- * against the full contract, and returns its serialized `ResourceProviderManifest`.
+ * Discovers exported `ResourceProviderDefinition` values from a built provider's module namespace, validates every
+ * discovered export against the full contract, and returns the serialized `ResourceProviderManifest`.
+ *
+ * Packages normally export a single provider. Multiple exports are also accepted when every export passes contract
+ * validation (sharing the package's required `kind`) and there is a unique strict-superset export whose
+ * `resourceTypes` keys strictly include every other export's keys and whose overlapping serialized resource types
+ * match identically. In that case the superset export's manifest is returned.
  */
 export const extractResourceProviderManifest = (input: {
   readonly packageName: string;
@@ -684,17 +742,89 @@ export const extractResourceProviderManifest = (input: {
       `The main entry exports no ResourceProviderDefinition: export your provider (created with defineResourceProvider) from src/index.ts`,
     ]);
   }
-  if (candidates.length > 1) {
-    const names = candidates.map(([name]) => name).join(", ");
+  if (candidates.length === 1) {
+    const [exportName, provider] = candidates[0]!;
+    return validateResourceProvider({
+      provider: provider as ResourceProviderDefinition,
+      exportName,
+      packageName: input.packageName,
+      configuredKind: input.configuredKind,
+    });
+  }
+
+  const validatedManifests: Array<{
+    readonly manifest: ResourceProviderManifest;
+    readonly typesByName: ReadonlyMap<string, SerializedResourceType>;
+    readonly keys: ReadonlySet<string>;
+  }> = [];
+  const validationErrors: Array<string> = [];
+
+  for (const [exportName, provider] of candidates) {
+    const validated = validateResourceProvider({
+      provider: provider as ResourceProviderDefinition,
+      exportName,
+      packageName: input.packageName,
+      configuredKind: input.configuredKind,
+    });
+    if (Result.isFailure(validated)) {
+      for (const problem of validated.failure) {
+        validationErrors.push(`export "${exportName}": ${problem}`);
+      }
+    } else {
+      const typesByName = new Map(validated.success.resourceTypes.map((rt) => [rt.name, rt]));
+      validatedManifests.push({
+        manifest: validated.success,
+        typesByName,
+        keys: new Set(typesByName.keys()),
+      });
+    }
+  }
+
+  if (validationErrors.length > 0) {
+    return Result.fail(validationErrors);
+  }
+
+  const superset = validatedManifests.find((candidate) =>
+    validatedManifests.every((other) => other === candidate || isStrictSupersetOf(candidate.keys, other.keys)),
+  );
+
+  if (superset === undefined) {
+    const summary = validatedManifests
+      .map(({ manifest, keys }) => `${manifest.exportName} (${[...keys].sort().join(", ")})`)
+      .join(", ");
+    const allKeys = new Set(validatedManifests.flatMap(({ keys }) => [...keys]));
+    const maxSize = Math.max(...validatedManifests.map(({ keys }) => keys.size));
+    const largest = validatedManifests.filter(({ keys }) => keys.size === maxSize);
+
+    if (largest.length > 1 && largest.every(({ keys }) => keys.size === allKeys.size)) {
+      const largestNames = largest.map(({ manifest }) => manifest.exportName).join(", ");
+      const sharedKeys = [...allKeys].sort().join(", ");
+      return Result.fail([
+        `The main entry exports multiple ResourceProviderDefinition values (${summary}) with identical largest resourceTypes keys (${largestNames} all declare [${sharedKeys}]): export a single provider or a unique strict-superset variant`,
+      ]);
+    }
+
     return Result.fail([
-      `The main entry exports more than one ResourceProviderDefinition (${names}): export exactly one provider per package`,
+      `The main entry exports multiple ResourceProviderDefinition values (${summary}) with no unique strict superset covering all resourceTypes (${[...allKeys].sort().join(", ")}): export a single provider or a unique strict-superset variant`,
     ]);
   }
-  const [exportName, provider] = candidates[0]!;
-  return validateResourceProvider({
-    provider: provider as ResourceProviderDefinition,
-    exportName,
-    packageName: input.packageName,
-    configuredKind: input.configuredKind,
-  });
+
+  const conflicts: Array<string> = [];
+  for (const other of validatedManifests) {
+    if (other === superset) continue;
+    for (const resourceType of other.manifest.resourceTypes) {
+      const supersetType = superset.typesByName.get(resourceType.name);
+      if (supersetType === undefined || !deepJsonEqual(supersetType, resourceType)) {
+        conflicts.push(
+          `The main entry exports multiple ResourceProviderDefinition values, but resourceTypes.${resourceType.name} in "${other.manifest.exportName}" conflicts with superset export "${superset.manifest.exportName}"`,
+        );
+      }
+    }
+  }
+
+  if (conflicts.length > 0) {
+    return Result.fail(conflicts);
+  }
+
+  return Result.succeed(superset.manifest);
 };

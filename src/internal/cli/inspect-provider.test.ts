@@ -91,4 +91,211 @@ export const metrics = defineResourceProvider({
       runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-broken" })),
     ).rejects.toThrow();
   });
+
+  test("round-trips a built provider whose resourceTypes key is 'package' with module 'packages'", async () => {
+    const publicIndexUrl = pathToFileURL(resolve(import.meta.dir, "../../index.ts")).href;
+    const dir = writeFixture(
+      "package-registry",
+      `import { v } from "convex/values";
+import { defineResourceProvider, defineResourceType, segmentedId } from ${JSON.stringify(publicIndexUrl)};
+
+const packageId = segmentedId({
+  parts: [
+    { name: "organization", allowed: /^[a-z0-9-]+$/ },
+    { name: "name", allowed: /^[a-z0-9._-]+$/ },
+  ],
+  ignoresCase: false,
+  reach: "organization",
+});
+
+export const packageRegistry = defineResourceProvider({
+  kind: "package-registry",
+  resourceTypes: {
+    package: defineResourceType({
+      module: "packages",
+      label: "Packages",
+      description: "Published packages",
+      spec: v.object({ organization: v.string(), name: v.string() }),
+      resource: v.object({ id: v.string(), organization: v.string(), name: v.string() }),
+      changes: v.object({}),
+      parent: v.object({}),
+      id: packageId,
+      createdIn: { id: packageId, read: packageId.ofParts, write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }) },
+      listedIn: { id: null, read: () => "everything", write: (p) => p },
+      idAfter: () => "unchanged",
+      permissions: ["read", "publish"],
+      requires: { create: "publish", get: "read", list: "read", update: "publish", remove: "publish" },
+      operations: {},
+    }),
+  },
+});
+`,
+    );
+
+    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-package-registry" }));
+    expect(manifest.kind).toBe("package-registry");
+    expect(manifest.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([
+      { name: "package", module: "packages" },
+    ]);
+
+    await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
+    const published = await runFs(readPublishedResourceProviderManifest(dir));
+    expect(published).toEqual(manifest);
+    await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
+  });
+
+  test("inspects a built provider exporting base + strict-superset variant and writes the superset manifest", async () => {
+    const publicIndexUrl = pathToFileURL(resolve(import.meta.dir, "../../index.ts")).href;
+    const dir = writeFixture(
+      "backend-host",
+      `import { v } from "convex/values";
+import { defineResourceProvider, defineResourceType, segmentedId } from ${JSON.stringify(publicIndexUrl)};
+
+const serverId = segmentedId({
+  parts: [{ name: "server", allowed: /^[a-z0-9-]+$/ }],
+  ignoresCase: false,
+  reach: "server",
+});
+
+const deploymentId = segmentedId({
+  parts: [
+    { name: "server", allowed: /^[a-z0-9-]+$/ },
+    { name: "deployment", allowed: /^[a-z0-9-]+$/ },
+  ],
+  ignoresCase: false,
+  reach: "server",
+});
+
+const server = defineResourceType({
+  module: "servers",
+  label: "Servers",
+  description: "Backend host servers",
+  spec: v.object({ server: v.string() }),
+  resource: v.object({ id: v.string(), server: v.string() }),
+  changes: v.object({}),
+  parent: v.object({}),
+  id: serverId,
+  createdIn: { id: serverId, read: serverId.ofParts, write: (_s, { parts }) => ({ server: parts.server }) },
+  listedIn: { id: null, read: () => "everything", write: (p) => p },
+  idAfter: () => "unchanged",
+  permissions: ["read", "write"],
+  requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+  operations: {},
+});
+
+const deployment = defineResourceType({
+  module: "deployments",
+  label: "Deployments",
+  description: "Server deployments",
+  spec: v.object({ server: v.string(), deployment: v.string() }),
+  resource: v.object({ id: v.string(), server: v.string(), deployment: v.string() }),
+  changes: v.object({}),
+  parent: v.object({ server: v.string() }),
+  id: deploymentId,
+  createdIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (spec, { parts }) => ({ ...spec, server: parts.server }) },
+  listedIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (_p, { parts }) => ({ server: parts.server }) },
+  idAfter: () => "unchanged",
+  permissions: ["read", "deploy"],
+  requires: { create: "deploy", get: "read", list: "read", update: "deploy", remove: "deploy" },
+  operations: {},
+});
+
+export const backendHost = defineResourceProvider({
+  kind: "backend-host",
+  resourceTypes: { server },
+});
+
+export const backendHostWithDeployments = defineResourceProvider({
+  kind: "backend-host",
+  resourceTypes: { server, deployment },
+});
+`,
+    );
+
+    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host" }));
+    expect(manifest.kind).toBe("backend-host");
+    expect(manifest.exportName).toBe("backendHostWithDeployments");
+    expect(manifest.resourceTypes.map((rt) => ({ name: rt.name, module: rt.module }))).toEqual([
+      { name: "server", module: "servers" },
+      { name: "deployment", module: "deployments" },
+    ]);
+
+    await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
+    const published = await runFs(readPublishedResourceProviderManifest(dir));
+    expect(published).toEqual(manifest);
+    await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
+  });
+
+  test("fails when a built multi-export provider has conflicting overlapping resource type definitions", async () => {
+    const publicIndexUrl = pathToFileURL(resolve(import.meta.dir, "../../index.ts")).href;
+    const dir = writeFixture(
+      "backend-host-conflict",
+      `import { v } from "convex/values";
+import { defineResourceProvider, defineResourceType, segmentedId } from ${JSON.stringify(publicIndexUrl)};
+
+const serverId = segmentedId({
+  parts: [{ name: "server", allowed: /^[a-z0-9-]+$/ }],
+  ignoresCase: false,
+  reach: "server",
+});
+
+const deploymentId = segmentedId({
+  parts: [
+    { name: "server", allowed: /^[a-z0-9-]+$/ },
+    { name: "deployment", allowed: /^[a-z0-9-]+$/ },
+  ],
+  ignoresCase: false,
+  reach: "server",
+});
+
+const makeServer = (label) => defineResourceType({
+  module: "servers",
+  label,
+  description: "Backend host servers",
+  spec: v.object({ server: v.string() }),
+  resource: v.object({ id: v.string(), server: v.string() }),
+  changes: v.object({}),
+  parent: v.object({}),
+  id: serverId,
+  createdIn: { id: serverId, read: serverId.ofParts, write: (_s, { parts }) => ({ server: parts.server }) },
+  listedIn: { id: null, read: () => "everything", write: (p) => p },
+  idAfter: () => "unchanged",
+  permissions: ["read", "write"],
+  requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+  operations: {},
+});
+
+const deployment = defineResourceType({
+  module: "deployments",
+  label: "Deployments",
+  description: "Server deployments",
+  spec: v.object({ server: v.string(), deployment: v.string() }),
+  resource: v.object({ id: v.string(), server: v.string(), deployment: v.string() }),
+  changes: v.object({}),
+  parent: v.object({ server: v.string() }),
+  id: deploymentId,
+  createdIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (spec, { parts }) => ({ ...spec, server: parts.server }) },
+  listedIn: { id: serverId, read: ({ server }) => serverId.ofParts({ server }), write: (_p, { parts }) => ({ server: parts.server }) },
+  idAfter: () => "unchanged",
+  permissions: ["read", "deploy"],
+  requires: { create: "deploy", get: "read", list: "read", update: "deploy", remove: "deploy" },
+  operations: {},
+});
+
+export const backendHost = defineResourceProvider({
+  kind: "backend-host-conflict",
+  resourceTypes: { server: makeServer("Servers") },
+});
+
+export const backendHostWithDeployments = defineResourceProvider({
+  kind: "backend-host-conflict",
+  resourceTypes: { server: makeServer("Different Servers"), deployment },
+});
+`,
+    );
+
+    await expect(
+      runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host-conflict" })),
+    ).rejects.toThrow("conflicts with superset export");
+  });
 });

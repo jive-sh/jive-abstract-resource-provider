@@ -3,7 +3,7 @@
   "license": "MIT",
   "name": "jive-abstract-resource-provider",
   "description": "The Jive abstract every resource provider extends: defines resource types, ID formats, permissions, operations, and the jive-resource-provider CLI.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "peerDependencies": {
     "convex": "^1.48.0",
