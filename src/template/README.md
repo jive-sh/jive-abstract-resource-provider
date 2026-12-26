@@ -1,8 +1,9 @@
 # jive-resource-provider-example-provider
 
 The Jive resource provider for `example-provider`. It declares the provider's resource types, ID formats, permissions,
-and custom operations using [`jive-abstract-resource-provider`](https://www.npmjs.com/package/jive-abstract-resource-provider),
-and `jive-connector-<system>` packages implement it.
+optional cross-resource `setup` operations, and custom operations using
+[`jive-abstract-resource-provider`](https://www.npmjs.com/package/jive-abstract-resource-provider), and
+`jive-connector-<system>` packages implement it.
 
 ## Developing
 

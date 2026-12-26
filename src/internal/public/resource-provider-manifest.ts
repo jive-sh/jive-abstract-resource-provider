@@ -1,6 +1,6 @@
 import { Array as Arr, Equal, Option, Predicate, Record, Result, Schema } from "effect";
 import { getSegmentedIdMetadata, isSafeId, matchesWhole, type IdFormat, type ParsedId, type SegmentedIdMetadata } from "./ids";
-import type { OperationDefinition, ResourceProviderDefinition, ResourceTypeDefinition } from "./provider";
+import type { OperationDefinition, ResourceProviderDefinition, ResourceTypeDefinition, SetupDefinition } from "./provider";
 import {
   isConvexValidator,
   SerializedObjectFieldSchema,
@@ -27,6 +27,9 @@ export const RESOURCE_PROVIDER_PACKAGE_PREFIX = "jive-resource-provider-";
 
 /** The five standard CRUD actions every resource type exposes; custom operations may not collide with them. */
 export const STANDARD_CRUD_ACTIONS = ["create", "get", "list", "update", "remove"] as const;
+
+/** The optional cross-resource deploy-time lifecycle action; custom operations may not collide with it. */
+export const SETUP_ACTION = "setup" as const;
 
 /** Arguments every connector call reserves; custom operations may not declare them (`spec` allowed with `authorizeOn: "createdIn"`). */
 export const RESERVED_OPERATION_ARGUMENTS = ["id", "parts", "connection", "caller", "token", "ctx", "immutableIds", "spec", "changes", "parent"] as const;
@@ -93,6 +96,12 @@ const resourceTypeNameError = (value: string): Option.Option<string> => {
   return UNSAFE_PROPERTY_NAMES.has(value) ? Option.some("cannot be a reserved Object property name") : Option.none();
 };
 
+const argumentNameError = (value: string): Option.Option<string> => {
+  if (!IDENTIFIER_PATTERN.test(value)) return Option.some(`must be a valid JavaScript identifier matching ${IDENTIFIER_PATTERN.source}`);
+  if (UNSAFE_PROPERTY_NAMES.has(value)) return Option.some("cannot be a reserved Object property name");
+  return JS_RESERVED_WORDS.has(value) ? Option.some(`"${value}" is a reserved JavaScript keyword`) : Option.none();
+};
+
 export const KindSchema = Schema.String.check(Schema.isPattern(KIND_PATTERN)).annotate({
   description: 'A resource provider kind in lowercase kebab-case, e.g. "observability" or "object-store".',
 });
@@ -101,6 +110,16 @@ export const IdentifierSchema = Schema.String.check(
   Schema.isPattern(IDENTIFIER_PATTERN),
   Schema.makeFilter((value: string) => (JS_RESERVED_WORDS.has(value) ? `"${value}" is a reserved JavaScript keyword` : true)),
 );
+
+export const ArgumentNameSchema = Schema.String.check(
+  Schema.isPattern(IDENTIFIER_PATTERN),
+  Schema.makeFilter((value: string) => {
+    if (UNSAFE_PROPERTY_NAMES.has(value)) return `"${value}" is a reserved Object property name`;
+    return JS_RESERVED_WORDS.has(value) ? `"${value}" is a reserved JavaScript keyword` : true;
+  }),
+).annotate({
+  description: "An argument name matching non-reserved JavaScript identifier syntax and excluding Object prototype property names.",
+});
 
 export const ResourceTypeNameSchema = Schema.String.check(
   Schema.isPattern(IDENTIFIER_PATTERN),
@@ -116,6 +135,51 @@ export const SerializedIdArgumentSchema = Schema.Struct({
   permission: Schema.NonEmptyString,
 });
 export type SerializedIdArgument = typeof SerializedIdArgumentSchema.Type;
+
+export const SerializedResourceArgumentSchema = Schema.Struct({
+  argument: ArgumentNameSchema,
+  provider: KindSchema,
+  resourceType: ResourceTypeNameSchema,
+  optional: Schema.Boolean,
+});
+export type SerializedResourceArgument = typeof SerializedResourceArgumentSchema.Type;
+
+export const SerializedSetupSchema = Schema.Struct({
+  requires: Schema.NonEmptyString,
+  /** Set for a `setup` contract whose definition says `authorizeOn: "createdIn"`. */
+  authorizeAt: Schema.OptionFromOptionalKey(Schema.Literal("createdIn")),
+  resourceArguments: Schema.Array(SerializedResourceArgumentSchema),
+  args: Schema.Record(Schema.String, SerializedObjectFieldSchema),
+  returns: SerializedValidatorSchema,
+}).check(
+  Schema.makeFilter((setup) => {
+    const seenResourceArgs = new Set<string>();
+    for (const entry of setup.resourceArguments) {
+      if (RESERVED_OPERATION_ARGUMENTS.some((reserved) => reserved === entry.argument)) {
+        return `setup.resourceArguments.${entry.argument} collides with reserved call argument "${entry.argument}"`;
+      }
+      if (seenResourceArgs.has(entry.argument)) {
+        return `setup.resourceArguments declares "${entry.argument}" more than once`;
+      }
+      seenResourceArgs.add(entry.argument);
+    }
+    for (const argument of Object.keys(setup.args)) {
+      const maybeNameError = argumentNameError(argument);
+      if (Option.isSome(maybeNameError)) {
+        return `setup.args.${argument} ${maybeNameError.value}`;
+      }
+      if (seenResourceArgs.has(argument)) {
+        return `setup.args.${argument} collides with setup.resourceArguments.${argument}`;
+      }
+      if (argument === "spec" && Option.isSome(setup.authorizeAt)) continue;
+      if (RESERVED_OPERATION_ARGUMENTS.some((reserved) => reserved === argument)) {
+        return `setup.args.${argument} collides with reserved call argument "${argument}"`;
+      }
+    }
+    return true;
+  }),
+);
+export type SerializedSetup = typeof SerializedSetupSchema.Type;
 
 export const SerializedOperationSchema = Schema.Struct({
   name: IdentifierSchema,
@@ -147,6 +211,8 @@ export const SerializedResourceTypeSchema = Schema.Struct({
   parent: SerializedValidatorSchema,
   /** The parts of a `segmentedId`; none for a type whose id has a format of its own. */
   idParts: Schema.OptionFromOptionalKey(Schema.Array(Schema.NonEmptyString)),
+  /** Optional cross-resource deploy-time `setup` contract; none when the resource type declares no `setup`. */
+  setup: Schema.OptionFromOptionalKey(SerializedSetupSchema),
   operations: Schema.Array(SerializedOperationSchema),
 });
 export type SerializedResourceType = typeof SerializedResourceTypeSchema.Type;
@@ -168,6 +234,9 @@ const isList = (value: unknown): boolean => Array.isArray(value);
 
 /** Checks whether a value is a valid resource type key (property-key identifier, excluding Object prototype keys). */
 export const isValidResourceTypeName = (value: unknown): value is string => typeof value === "string" && Option.isNone(resourceTypeNameError(value));
+
+/** Checks whether a value is a valid argument name (non-reserved JS identifier, excluding Object prototype keys). */
+export const isValidArgumentName = (value: unknown): value is string => typeof value === "string" && Option.isNone(argumentNameError(value));
 
 /** Checks whether an exported value has the top-level shape of a `ResourceProviderDefinition`. */
 export const isResourceProviderDefinition = (value: unknown): value is ResourceProviderDefinition =>
@@ -500,8 +569,187 @@ const validateIdArguments = (
   return serialized;
 };
 
-const isReservedArgument = (argument: string, { authorizeOn }: OperationDefinition): boolean =>
+const isReservedArgument = (argument: string, { authorizeOn }: Pick<OperationDefinition, "authorizeOn">): boolean =>
   RESERVED_OPERATION_ARGUMENTS.some((reserved) => reserved === argument) && !(argument === "spec" && authorizeOn === "createdIn");
+
+const validateSetupResourceArguments = (
+  input: Checked & { readonly rawArguments: unknown },
+): { readonly resourceArguments: ReadonlyArray<SerializedResourceArgument>; readonly names: ReadonlySet<string> } => {
+  const { label, problems, rawArguments } = input;
+  const names = new Set<string>();
+  const resourceArguments: Array<SerializedResourceArgument> = [];
+  if (!Array.isArray(rawArguments)) {
+    problems.push(`${label}.resourceArguments must be an array of SetupResourceArgument objects`);
+    return { resourceArguments, names };
+  }
+  const items: ReadonlyArray<unknown> = rawArguments;
+  for (const [index, entry] of items.entries()) {
+    const entryLabel = `${label}.resourceArguments[${index}]`;
+    if (!Predicate.isObject(entry)) {
+      problems.push(`${entryLabel} must be an object with argument, provider, resourceType, and optional`);
+      continue;
+    }
+    const maybeArgument = Option.filter(Record.get(entry, "argument"), (value): value is string => typeof value === "string");
+    const maybeProviderField = Record.get(entry, "provider");
+    const maybeProvider = Option.filter(maybeProviderField, (value): value is string => typeof value === "string");
+    const maybeResourceType = Option.filter(Record.get(entry, "resourceType"), (value): value is string => typeof value === "string");
+    const maybeOptional = Option.filter(Record.get(entry, "optional"), (value): value is boolean => typeof value === "boolean");
+
+    let entryValid = true;
+    if (Option.isNone(maybeArgument)) {
+      problems.push(`${entryLabel}.argument must be a string`);
+      entryValid = false;
+    } else {
+      const maybeNameError = argumentNameError(maybeArgument.value);
+      if (Option.isSome(maybeNameError)) {
+        problems.push(`${entryLabel}.argument (${JSON.stringify(maybeArgument.value)}) ${maybeNameError.value}`);
+        entryValid = false;
+      } else if (RESERVED_OPERATION_ARGUMENTS.some((reserved) => reserved === maybeArgument.value)) {
+        problems.push(`${entryLabel}.argument collides with reserved call argument "${maybeArgument.value}"`);
+        entryValid = false;
+      } else if (names.has(maybeArgument.value)) {
+        problems.push(`${label}.resourceArguments declares "${maybeArgument.value}" more than once`);
+        entryValid = false;
+      } else {
+        names.add(maybeArgument.value);
+      }
+    }
+
+    if (Option.isNone(maybeProvider) || !KIND_PATTERN.test(maybeProvider.value)) {
+      const shown = Option.match(maybeProviderField, { onNone: () => "missing", onSome: (value) => JSON.stringify(value) });
+      problems.push(`${entryLabel}.provider (${shown}) must be a lowercase kebab-case resource provider kind (e.g. "git-host")`);
+      entryValid = false;
+    }
+
+    if (Option.isNone(maybeResourceType)) {
+      problems.push(`${entryLabel}.resourceType must be a string`);
+      entryValid = false;
+    } else {
+      const maybeTypeError = resourceTypeNameError(maybeResourceType.value);
+      if (Option.isSome(maybeTypeError)) {
+        problems.push(`${entryLabel}.resourceType (${JSON.stringify(maybeResourceType.value)}) ${maybeTypeError.value}`);
+        entryValid = false;
+      }
+    }
+
+    if (Option.isNone(maybeOptional)) {
+      problems.push(`${entryLabel}.optional must be a boolean`);
+      entryValid = false;
+    }
+
+    if (entryValid && Option.isSome(maybeArgument) && Option.isSome(maybeProvider) && Option.isSome(maybeResourceType) && Option.isSome(maybeOptional)) {
+      resourceArguments.push({
+        argument: maybeArgument.value,
+        provider: maybeProvider.value,
+        resourceType: maybeResourceType.value,
+        optional: maybeOptional.value,
+      });
+    }
+  }
+  return { resourceArguments, names };
+};
+
+const validateSetup = (
+  input: Checked & {
+    readonly rawSetup: unknown;
+    readonly maybePermissions: Option.Option<{ readonly list: ReadonlyArray<string>; readonly ownerLabel: string }>;
+  },
+): Option.Option<SerializedSetup> => {
+  const { label, problems, rawSetup, maybePermissions } = input;
+  if (!Predicate.isObject(rawSetup)) {
+    problems.push(`${label} must be a SetupDefinition object`);
+    return Option.none();
+  }
+
+  const maybeRequiresField = Record.get(rawSetup, "requires");
+  const maybeRequires = Option.filter(maybeRequiresField, (value): value is string => typeof value === "string" && value.length > 0);
+  const isPermitted =
+    Option.isSome(maybeRequires) && Option.match(maybePermissions, { onNone: () => true, onSome: ({ list }) => list.includes(maybeRequires.value) });
+  if (Option.isNone(maybeRequires)) {
+    problems.push(`${label}.requires must be a non-empty permission name`);
+  } else if (!isPermitted && Option.isSome(maybePermissions)) {
+    const { list, ownerLabel } = maybePermissions.value;
+    problems.push(`${label}.requires names ${JSON.stringify(maybeRequires.value)}, which is not in ${ownerLabel}.permissions (${list.join(", ")})`);
+  }
+
+  const maybeAuthorizeOnField = Record.get(rawSetup, "authorizeOn");
+  const maybeAuthorizeOn = Option.filter(maybeAuthorizeOnField, (value): value is "resource" | "createdIn" => value === "resource" || value === "createdIn");
+  if (Option.isNone(maybeAuthorizeOn)) {
+    problems.push(`${label}.authorizeOn must be "resource" or "createdIn"`);
+  }
+
+  const maybeRawResourceArgs = Record.get(rawSetup, "resourceArguments");
+  const { resourceArguments, names: resourceArgNames } = validateSetupResourceArguments({
+    label,
+    problems,
+    rawArguments: Option.getOrElse(maybeRawResourceArgs, () => "missing"),
+  });
+
+  const maybeRawArgs = Record.get(rawSetup, "args");
+  const serializeSetupArgs = (): Option.Option<SerializedSetup["args"]> => {
+    if (Option.isNone(maybeRawArgs) || !Predicate.isObject(maybeRawArgs.value)) {
+      problems.push(`${label}.args must be a record of Convex validators`);
+      return Option.none();
+    }
+    const rawArgs = maybeRawArgs.value;
+    const effectiveAuthorizeOn = Option.getOrElse(maybeAuthorizeOn, () => "resource" as const);
+    for (const argument of Object.keys(rawArgs)) {
+      const maybeNameError = argumentNameError(argument);
+      if (Option.isSome(maybeNameError)) {
+        problems.push(`${label}.args.${argument} ${maybeNameError.value}`);
+        continue;
+      }
+      if (resourceArgNames.has(argument)) {
+        problems.push(`${label}.args.${argument} collides with ${label}.resourceArguments.${argument}`);
+        continue;
+      }
+      if (isReservedArgument(argument, { authorizeOn: effectiveAuthorizeOn })) {
+        problems.push(`${label}.args.${argument} collides with reserved call argument "${argument}"`);
+      }
+    }
+    return valueOrProblem(serializePropertyValidators(rawArgs, `${label}.args`), problems);
+  };
+  const maybeArgs = serializeSetupArgs();
+
+  const maybeRawReturns = Record.get(rawSetup, "returns");
+  const serializeSetupReturns = (): Option.Option<SerializedValidator> => {
+    if (Option.isNone(maybeRawReturns)) {
+      problems.push(`${label}.returns is not a Convex validator`);
+      return Option.none();
+    }
+    if (isConvexValidator(maybeRawReturns.value) && maybeRawReturns.value.isOptional === "optional") {
+      problems.push(`${label}.returns cannot be an optional Convex validator`);
+      return Option.none();
+    }
+    return valueOrProblem(serializeValidator(maybeRawReturns.value, `${label}.returns`), problems);
+  };
+  const maybeReturns = serializeSetupReturns();
+
+  if (!isPermitted || Option.isNone(maybeRequires) || Option.isNone(maybeAuthorizeOn)) return Option.none();
+  return Option.map(Option.all({ args: maybeArgs, returns: maybeReturns }), ({ args, returns }) => ({
+    requires: maybeRequires.value,
+    authorizeAt: maybeAuthorizeOn.value === "createdIn" ? Option.some("createdIn") : Option.none(),
+    resourceArguments,
+    args,
+    returns,
+  }));
+};
+
+/**
+ * Validates and serializes a single {@link SetupDefinition} into its decoded {@link SerializedSetup}, for use by
+ * `jive-abstract-connector`'s `connection.schema` and manifest builders without duplicating serialization logic.
+ */
+export const serializeSetup = (setup: SetupDefinition, path = "setup"): Result.Result<SerializedSetup, string> => {
+  const problems: Array<string> = [];
+  const maybeSerialized = validateSetup({ label: path, problems, rawSetup: setup, maybePermissions: Option.none() });
+  if (problems.length > 0 || Option.isNone(maybeSerialized)) {
+    return Result.fail(problems.length > 0 ? problems.join("; ") : `${path} could not be serialized`);
+  }
+  return Result.mapError(
+    Schema.decodeUnknownResult(Schema.toType(SerializedSetupSchema))(maybeSerialized.value),
+    (error) => `${path} failed schema validation: ${error.message}`,
+  );
+};
 
 const validateOperation = (
   input: Checked & {
@@ -515,6 +763,10 @@ const validateOperation = (
   const { label, problems, typeLabel, name, operation, permissions, permissionsByType } = input;
   if (STANDARD_CRUD_ACTIONS.some((action) => action === name)) {
     problems.push(`${label} collides with standard CRUD action "${name}"`);
+    return Option.none();
+  }
+  if (name === SETUP_ACTION) {
+    problems.push(`${label} collides with reserved lifecycle action "${SETUP_ACTION}"; declare setup on ${typeLabel}.${SETUP_ACTION} instead`);
     return Option.none();
   }
   if (!isValidIdentifier(name)) {
@@ -602,6 +854,19 @@ const validateResourceType = (
   const permissions = validatePermissions({ label, problems, permissions: type.permissions });
   const maybeRequires = validateRequires({ label, problems, requires: type.requires, permissions });
 
+  const validateTypeSetup = (): Option.Option<SerializedSetup> => {
+    const maybeRawSetupField = Record.get(type, "setup");
+    if (Option.isNone(maybeRawSetupField)) return Option.none();
+    if (!Option.isOption(maybeRawSetupField.value)) {
+      problems.push(`${label}.setup must be an Option<SetupDefinition> (use defineResourceType or Option.some/Option.none)`);
+      return Option.none();
+    }
+    return Option.flatMap(maybeRawSetupField.value, (rawSetup) =>
+      validateSetup({ label: `${label}.setup`, problems, rawSetup, maybePermissions: Option.some({ list: permissions, ownerLabel: label }) }),
+    );
+  };
+  const maybeSetup = validateTypeSetup();
+
   if (!Predicate.isObject(type.operations)) problems.push(`${label}.operations must be a record of OperationDefinition objects`);
   const definitions = Predicate.isObject(type.operations) ? Object.entries(type.operations) : [];
   const operations = Arr.getSomes(
@@ -619,6 +884,7 @@ const validateResourceType = (
     requires,
     ...shapes,
     idParts: Option.map(maybeIdMetadata, ({ parts }) => parts.map(({ name }) => name)),
+    setup: maybeSetup,
     operations,
   }));
 };

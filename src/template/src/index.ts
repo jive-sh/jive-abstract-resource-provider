@@ -44,6 +44,7 @@ export const resourceProvider = defineResourceProvider({
         update: "write",
         remove: "write",
       },
+      // Optionally declare `setup` (spreading `SETUP_DEFAULTS`) for idempotent cross-resource organization-deploy wiring.
       operations: {},
     }),
   },

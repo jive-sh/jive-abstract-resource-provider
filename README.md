@@ -27,11 +27,11 @@ The main entry (`src/index.ts`) is pure TypeScript + Convex validators + Effect 
 imports, so Convex components (`jive-connector-<system>`), `jive-abstract-connector`, and browser apps (`@jive-sh/app`)
 can import it directly.
 
-- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `getResourceType`
+- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `SETUP_DEFAULTS`, `getResourceType`, `setupArgValidators`
 - **ID formats**: `segmentedId`, `isSafeId`, `getSegmentedIdMetadata`, and types `IdFormat`, `IdPart`, `ParsedId`, `SegmentedIdMetadata`
-- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `OperationDefinition`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
-- **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `offer`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
-- **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `IdentifierSchema`, `ResourceTypeNameSchema`, `isValidResourceTypeName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
+- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
+- **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `resourceRef`, `resourceRefOf`, `offer`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
+- **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `SETUP_ACTION`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `IdentifierSchema`, `ArgumentNameSchema`, `ResourceTypeNameSchema`, `isValidArgumentName`, `isValidResourceTypeName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedSetupSchema`, `SerializedResourceArgumentSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `serializeSetup`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
 
 ```ts
 import { v } from "convex/values";
@@ -83,6 +83,47 @@ export const observability = defineResourceProvider({
 
 export type ObservabilityComponentApi<Name extends ComponentName = ComponentName> = ProviderComponentApi<typeof observability, Name>;
 ```
+
+### Cross-resource `setup` operations
+
+A resource type may declare an optional `setup` contract for idempotent organization-deploy setup that accepts linked
+generic resource references across providers (for example, `package-registry.package` accepting a `git-host.repository`
+reference to create the package and register trusted publishing). Spread `SETUP_DEFAULTS` first when `authorizeOn` is
+`"resource"` and no extra `args` are needed:
+
+```ts
+import { v } from "convex/values";
+import { defineResourceType, ensuredOf, SETUP_DEFAULTS } from "jive-abstract-resource-provider";
+
+const packageResource = v.object({ id: v.string(), name: v.string() });
+
+// Inside defineResourceProvider({ kind: "package-registry", resourceTypes: { package: ... } })
+defineResourceType({
+  // ...standard fields (module, label, description, spec, resource, changes, parent, id, createdIn, listedIn, idAfterChanges, permissions, requires)...
+  setup: {
+    ...SETUP_DEFAULTS,
+    requires: "publish",
+    resourceArguments: [
+      { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
+    ],
+    args: {
+      workflowFile: v.optional(v.string()),
+      environment: v.optional(v.string()),
+    },
+    returns: ensuredOf(packageResource),
+  },
+  operations: {},
+});
+```
+
+- `setup` is optional on `defineResourceType`: omitting it yields `setup: Option.none()` on `ResourceTypeDefinition`, keeps
+  `ResourceTypeApi` unchanged (no `setup` action), and omits `"setup"` in the published `jive.resourceProvider` JSON.
+- Each entry in `resourceArguments` adds a typed `resourceRefOf(provider, resourceType)` argument (`{ provider,
+  resourceType, id, system?, parts? }`, wrapped in `v.optional(...)` when `optional: true`) to `ResourceTypeApi["setup"]`
+  and `setupArgValidators(setup)`.
+- `extractResourceProviderManifest` serializes `setup` into `jive.resourceProvider.resourceTypes[*].setup` (and
+  `serializeSetup` produces the same decoded `SerializedSetup` for `jive-abstract-connector`'s `connection.schema`) so
+  `jive-abstract-organization` can validate wired resource pairs and invoke `setup` generically on deploy.
 
 **What may be absent is an [`Option`](https://effect.website/docs/data-types/option/)**, never `null` or `undefined`:
 
@@ -150,8 +191,8 @@ Both `build` and `audit` load the built main entry and fail on any violation of:
 1. **Single export (or unique strict-superset variant)**: `src/index.ts` must export at least one `ResourceProviderDefinition`, and every exported `ResourceProviderDefinition` must pass full contract validation under a valid non-reserved JavaScript identifier and match the package's required `kind`. Packages normally export one provider; multiple exports are allowed only when one unique strict-superset export's `resourceTypes` keys strictly include every other export's keys and all overlapping serialized `resourceTypes` match identically (for example, a base `backendHost` `{ server }` alongside `backendHostWithDeployments` `{ server, deployment }`), in which case `jive.resourceProvider` is emitted from that superset export. Disjoint exports, identical-key duplicates, conflicting overlapping definitions, and differing `kind` values fail validation.
 2. **Name and kind alignment**: `provider.kind` must be lowercase kebab-case and match the package name (`jive-resource-provider-<kind>` or org-scoped name / `jive.provider.kind`).
 3. **Valid resource type names and unique modules**: every `resourceTypes` key must match JavaScript property-key identifier syntax (`^[A-Za-z_$][A-Za-z0-9_$]*$`) and cannot be an Object prototype property name (`__proto__`, `constructor`, `prototype`); JavaScript reserved words such as `"package"` are allowed as resource type keys because they are object properties, not JS bindings. Every resource type's `module` and every custom operation name must still be a valid non-reserved JavaScript identifier, and `module` must be unique and not `"connection"`.
-4. **No CRUD or reserved-argument collisions**: no `operations` key may collide with `create`, `get`, `list`, `update`, or `remove`, and no operation argument may collide with reserved call arguments (`id`, `parts`, `connection`, `caller`, `token`, `ctx`, `immutableIds`, `changes`, `parent`, or `spec` unless `authorizeOn: "createdIn"`). Every operation says what its `id` names in `authorizeOn` and which arguments are ids in `idArguments`, which `OPERATION_DEFAULTS` sets to a resource and none.
-5. **Permission completeness**: every permission named in CRUD `requires`, operation `requires`, and operation `idArguments` must exist in the target resource type's `permissions`.
+4. **No CRUD, `setup`, or reserved-argument collisions**: no `operations` key may collide with `create`, `get`, `list`, `update`, `remove`, or `setup`, and no operation or `setup` argument may collide with reserved call arguments (`id`, `parts`, `connection`, `caller`, `token`, `ctx`, `immutableIds`, `changes`, `parent`, or `spec` unless `authorizeOn: "createdIn"`), Object prototype property names (`__proto__`, `constructor`, `prototype`), or another argument of the same `setup` contract. Every operation says what its `id` names in `authorizeOn` and which arguments are ids in `idArguments` (`OPERATION_DEFAULTS` sets a resource and none); every `setup` contract sets `authorizeOn`, `resourceArguments`, `args`, `requires`, and a required `returns` validator (`SETUP_DEFAULTS` sets `"resource"` and `{}`).
+5. **Permission completeness and cross-resource references**: every permission named in CRUD `requires`, `setup.requires`, operation `requires`, and operation `idArguments` must exist in the target resource type's `permissions`. Every `setup.resourceArguments` entry must reference a valid lowercase kebab-case `provider` kind and valid `resourceType` property-key name (excluding prototype keys).
 6. **ID safety and round-tripping**: `id` (and distinct `createdIn.id` / `listedIn.id` formats) must reject unsafe characters (`*`, `..`, `.`, `?`, `#`, `%`, `\`, whitespace, control characters, non-ASCII, empty segments) and round-trip `fromParts` and `parseId` cleanly under `isSafeId`.
 
 ## Published `jive.resourceProvider` manifest
@@ -201,10 +242,11 @@ During `jive-resource-provider cicd build`, the CLI writes a serialized `jive.re
 ```
 
 Consumers such as `@jive-sh/jive`, `jive-abstract-organization`, and `@jive-sh/app` can decode this block directly with
-`ResourceProviderManifestSchema` from published npm metadata without executing package code. Two keys are there only when they
-are set: `idParts` on a type whose id is a `segmentedId`, and `authorizeAt: "createdIn"` on an operation whose `authorizeOn` is
-`"createdIn"`. Decoded, each is an `Option`. `validateResourceProvider` and `extractResourceProviderManifest` answer the decoded
-form, which `Schema.encodeSync(ResourceProviderManifestSchema)` turns into the published JSON.
+`ResourceProviderManifestSchema` from published npm metadata without executing package code. Three keys are there only when they
+are set: `idParts` on a type whose id is a `segmentedId`, `setup` on a type declaring a cross-resource `setup` contract, and
+`authorizeAt: "createdIn"` on a `setup` or operation whose `authorizeOn` is `"createdIn"`. Decoded, each is an `Option`.
+`validateResourceProvider` and `extractResourceProviderManifest` answer the decoded form, which
+`Schema.encodeSync(ResourceProviderManifestSchema)` turns into the published JSON.
 
 ## Developing
 

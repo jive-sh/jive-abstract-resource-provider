@@ -4,15 +4,20 @@ import { Option, Result, Schema } from "effect";
 import { resourceProvider as sampleProvider } from "../../template/src/index";
 import samplePackageJson from "../../template/package.json";
 import { segmentedId, type IdFormat } from "./ids";
-import { defineResourceProvider, defineResourceType, OPERATION_DEFAULTS } from "./provider";
+import { defineResourceProvider, defineResourceType, OPERATION_DEFAULTS, SETUP_DEFAULTS } from "./provider";
 import {
+  ArgumentNameSchema,
   expectedKindForPackageName,
   extractResourceProviderManifest,
+  isValidArgumentName,
   isValidResourceTypeName,
   ResourceProviderManifestSchema,
   ResourceTypeNameSchema,
+  SerializedSetupSchema,
+  serializeSetup,
   validateResourceProvider,
 } from "./resource-provider-manifest";
+import { ensuredOf } from "./validators";
 
 const monitorId = segmentedId({
   parts: [
@@ -702,5 +707,463 @@ describe("extractResourceProviderManifest multi-export strict-superset resolutio
         'export "brokenBase": resourceTypes.server.requires.create names "nonexistent", which is not in resourceTypes.server.permissions (read, write)',
       ]),
     );
+  });
+
+  test("detects setup conflicts across multi-export strict-superset variants and accepts matching setups", () => {
+    const makeServerWithSetup = (environmentOptional: boolean) => ({
+      ...server,
+      setup: Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "write" as const,
+        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+        args: { environment: environmentOptional ? v.optional(v.string()) : v.string() },
+        returns: v.object({ status: v.literal("ready") }),
+      }),
+    });
+
+    const matching = Result.getOrThrow(
+      extract(
+        {
+          backendHost: defineResourceProvider({ kind: "backend-host", resourceTypes: { server: makeServerWithSetup(true) } }),
+          backendHostWithDeployments: defineResourceProvider({
+            kind: "backend-host",
+            resourceTypes: { server: makeServerWithSetup(true), deployment },
+          }),
+        },
+        "backend-host",
+      ),
+    );
+    expect(matching.resourceTypes.map(({ setup }) => Option.map(setup, ({ resourceArguments }) => resourceArguments))).toEqual([
+      Option.some([{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }]),
+      Option.none(),
+    ]);
+
+    expect(
+      extract(
+        {
+          backendHost: defineResourceProvider({ kind: "backend-host", resourceTypes: { server: makeServerWithSetup(true) } }),
+          backendHostWithDeployments: defineResourceProvider({
+            kind: "backend-host",
+            resourceTypes: { server: makeServerWithSetup(false), deployment },
+          }),
+        },
+        "backend-host",
+      ),
+    ).toEqual(
+      Result.fail([
+        'The main entry exports multiple ResourceProviderDefinition values, but resourceTypes.server in "backendHost" conflicts with superset export "backendHostWithDeployments"',
+      ]),
+    );
+  });
+});
+
+describe("cross-resource setup contracts", () => {
+  const packageId = segmentedId({
+    parts: [
+      { name: "organization", allowed: /^[a-z0-9-]+$/ },
+      { name: "name", allowed: /^[a-z0-9._-]+$/ },
+    ],
+    ignoresCase: false,
+    reach: "organization",
+  });
+
+  const packageResource = v.object({ id: v.string(), organization: v.string(), name: v.string() });
+  const basePackageType = defineResourceType({
+    module: "packages",
+    label: "Packages",
+    description: "Published packages",
+    spec: v.object({ organization: v.string(), name: v.string() }),
+    resource: packageResource,
+    changes: v.object({}),
+    parent: v.object({}),
+    id: packageId,
+    createdIn: {
+      id: packageId,
+      readId: packageId.fromParts,
+      write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }),
+    },
+    listedIn: "everything",
+    idAfterChanges: () => "unchanged",
+    permissions: ["read", "publish", "administer"],
+    requires: { create: "publish", get: "read", list: "read", update: "administer", remove: "administer" },
+    operations: {},
+  });
+
+  const withPackage = (change: Readonly<Record<string, unknown>>) => ({
+    kind: "package-registry",
+    resourceTypes: { package: { ...basePackageType, ...change } },
+  });
+
+  test("serializes and round-trips package-registry.package setup referencing git-host.repository", () => {
+    const setupDef = {
+      ...SETUP_DEFAULTS,
+      requires: "publish" as const,
+      resourceArguments: [
+        { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
+        { argument: "fallbackPackage", provider: "package-registry", resourceType: "package", optional: true },
+      ],
+      args: {
+        access: v.optional(v.union(v.literal("public"), v.literal("restricted"))),
+        workflowFile: v.optional(v.string()),
+        environment: v.string(),
+      },
+      returns: ensuredOf(packageResource),
+    };
+
+    const provider = defineResourceProvider({
+      kind: "package-registry",
+      resourceTypes: {
+        package: defineResourceType({
+          module: "packages",
+          label: "Packages",
+          description: "Published packages",
+          spec: v.object({ organization: v.string(), name: v.string() }),
+          resource: packageResource,
+          changes: v.object({}),
+          parent: v.object({}),
+          id: packageId,
+          createdIn: {
+            id: packageId,
+            readId: packageId.fromParts,
+            write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }),
+          },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["read", "publish", "administer"],
+          requires: { create: "publish", get: "read", list: "read", update: "administer", remove: "administer" },
+          setup: setupDef,
+          operations: {},
+        }),
+      },
+    });
+
+    const manifest = Result.getOrThrow(extract({ packageRegistry: provider }, "package-registry"));
+    const pkgType = Option.getOrThrow(Option.fromUndefinedOr(manifest.resourceTypes[0]));
+    expect(pkgType.name).toBe("package");
+    const serializedSetup = Option.getOrThrow(pkgType.setup);
+    expect(serializedSetup.requires).toBe("publish");
+    expect(serializedSetup.authorizeAt).toEqual(Option.none());
+    expect(serializedSetup.resourceArguments).toEqual([
+      { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
+      { argument: "fallbackPackage", provider: "package-registry", resourceType: "package", optional: true },
+    ]);
+    expect(serializedSetup.args).toEqual({
+      access: {
+        fieldType: {
+          type: "union",
+          value: [
+            { type: "literal", value: "public" },
+            { type: "literal", value: "restricted" },
+          ],
+        },
+        optional: true,
+      },
+      workflowFile: { fieldType: { type: "string" }, optional: true },
+      environment: { fieldType: { type: "string" }, optional: false },
+    });
+    expect(serializedSetup.returns.type).toBe("union");
+
+    // Published JSON encodes setup cleanly without authorizeAt when authorizeOn is "resource", and decodes back identically.
+    const json = published(manifest);
+    const serializedJsonText = JSON.stringify(json);
+    expect(serializedJsonText).toContain('"setup":{"requires":"publish","resourceArguments":[');
+    expect(serializedJsonText).not.toContain('"authorizeAt"');
+    expect(Schema.decodeUnknownSync(Schema.fromJsonString(ResourceProviderManifestSchema), { onExcessProperty: "error" })(serializedJsonText)).toEqual(
+      manifest,
+    );
+
+    // JSON Schema generation succeeds cleanly (no filtered Record key schemas or nullable optional traps).
+    const jsonSchemaDoc = Schema.toJsonSchemaDocument(ResourceProviderManifestSchema);
+    expect(jsonSchemaDoc.schema).toBeDefined();
+
+    // Direct serializeSetup helper matches manifest serialization identically.
+    expect(serializeSetup(setupDef, "package-registry.resourceTypes.package.setup")).toEqual(Result.succeed(serializedSetup));
+  });
+
+  test("omits setup in published JSON for backwards compatibility when setup is not declared", () => {
+    const provider = defineResourceProvider({ kind: "package-registry", resourceTypes: { package: basePackageType } });
+    const manifest = Result.getOrThrow(extract({ packageRegistry: provider }, "package-registry"));
+    const pkgType = Option.getOrThrow(Option.fromUndefinedOr(manifest.resourceTypes[0]));
+    expect(pkgType.setup).toEqual(Option.none());
+
+    const json = published(manifest);
+    expect(json.resourceTypes.map((type) => "setup" in type)).toEqual([false]);
+    expect(isDecodable(json)).toBe(true);
+
+    // Schema rejects explicit `setup: null` because `setup` uses Schema.OptionFromOptionalKey.
+    const withNullSetup = JSON.parse(JSON.stringify(json).replace('"operations":[]', '"setup":null,"operations":[]'));
+    expect(isDecodable(withNullSetup)).toBe(false);
+  });
+
+  test("supports setup without extra args, empty resourceArguments, and authorizeOn: createdIn with spec arg", () => {
+    const withoutArgs = withPackage({
+      setup: Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "publish",
+        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+        returns: v.object({ status: v.literal("ready") }),
+      }),
+    });
+    const manifest1 = Result.getOrThrow(extract({ packageRegistry: withoutArgs }, "package-registry"));
+    const setup1 = Option.getOrThrow(Option.getOrThrow(Option.fromUndefinedOr(manifest1.resourceTypes[0])).setup);
+    expect(setup1.args).toEqual({});
+
+    const withCreatedInAndSpec = withPackage({
+      setup: Option.some({
+        requires: "administer",
+        authorizeOn: "createdIn",
+        resourceArguments: [],
+        args: { spec: v.object({ name: v.string() }) },
+        returns: v.object({ status: v.literal("ready") }),
+      }),
+    });
+    const manifest2 = Result.getOrThrow(extract({ packageRegistry: withCreatedInAndSpec }, "package-registry"));
+    const setup2 = Option.getOrThrow(Option.getOrThrow(Option.fromUndefinedOr(manifest2.resourceTypes[0])).setup);
+    expect(setup2.authorizeAt).toEqual(Option.some("createdIn"));
+    expect(setup2.resourceArguments).toEqual([]);
+    expect(Object.keys(setup2.args)).toEqual(["spec"]);
+    expect(JSON.stringify(published(manifest2))).toContain('"authorizeAt":"createdIn"');
+  });
+
+  test("rejects operations named 'setup'", () => {
+    const withSetupOp = withPackage({
+      operations: { setup: { ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "publish" } },
+    });
+    expect(extract({ packageRegistry: withSetupOp }, "package-registry")).toEqual(
+      Result.fail([
+        'resourceTypes.package.operations.setup collides with reserved lifecycle action "setup"; declare setup on resourceTypes.package.setup instead',
+      ]),
+    );
+  });
+
+  test("rejects invalid setup definitions (undeclared permission, malformed references, invalid validators, reserved/prototype names)", () => {
+    const validate = (setup: unknown) => extract({ packageRegistry: withPackage({ setup }) }, "package-registry");
+
+    // Non-Option setup field
+    expect(Result.isFailure(validate("not-an-option"))).toBe(true);
+    // Non-object inside Option.some
+    expect(Result.isFailure(validate(Option.some("not-an-object")))).toBe(true);
+
+    // Undeclared permission
+    const badPerm = validate(
+      Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "delete-all",
+        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+        returns: v.null(),
+      }),
+    );
+    expect(Result.isFailure(badPerm)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(badPerm)).join("\n")).toContain('names "delete-all"');
+
+    // Invalid authorizeOn (including 0.1-style authorizeAt)
+    const badAuthOn = validate(
+      Option.some({
+        requires: "publish",
+        authorizeOn: "listedIn",
+        resourceArguments: [],
+        args: {},
+        returns: v.null(),
+      }),
+    );
+    expect(Result.isFailure(badAuthOn)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(badAuthOn)).join("\n")).toContain('authorizeOn must be "resource" or "createdIn"');
+
+    // Malformed provider references
+    for (const badProvider of ["", "Git-Host", "git_host", "git/host", "git.host", "__proto__", "-git"]) {
+      const res = validate(
+        Option.some({
+          ...SETUP_DEFAULTS,
+          requires: "publish",
+          resourceArguments: [{ argument: "repository", provider: badProvider, resourceType: "repository", optional: false }],
+          returns: v.null(),
+        }),
+      );
+      expect(Result.isFailure(res)).toBe(true);
+      expect(Option.getOrThrow(Result.getFailure(res)).join("\n")).toContain("lowercase kebab-case");
+    }
+
+    // Malformed resourceType references (including prototype keys)
+    for (const badType of ["", "my-repo", "1repo", "a/b", "__proto__", "constructor", "prototype"]) {
+      const res = validate(
+        Option.some({
+          ...SETUP_DEFAULTS,
+          requires: "publish",
+          resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: badType, optional: false }],
+          returns: v.null(),
+        }),
+      );
+      expect(Result.isFailure(res)).toBe(true);
+    }
+
+    // Reserved, invalid, and prototype argument names in resourceArguments
+    for (const badArg of ["", "my-arg", "1arg", "class", "package", "id", "connection", "caller", "spec", "__proto__", "constructor", "prototype"]) {
+      const res = validate(
+        Option.some({
+          ...SETUP_DEFAULTS,
+          requires: "publish",
+          resourceArguments: [{ argument: badArg, provider: "git-host", resourceType: "repository", optional: false }],
+          returns: v.null(),
+        }),
+      );
+      expect(Result.isFailure(res)).toBe(true);
+    }
+
+    // Duplicate resourceArguments entry
+    const dupArg = validate(
+      Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "publish",
+        resourceArguments: [
+          { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
+          { argument: "repository", provider: "git-host", resourceType: "repository", optional: true },
+        ],
+        returns: v.null(),
+      }),
+    );
+    expect(Result.isFailure(dupArg)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(dupArg)).join("\n")).toContain('declares "repository" more than once');
+
+    // Non-boolean optional flag
+    const badOptional = validate(
+      Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "publish",
+        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: "yes" }],
+        returns: v.null(),
+      }),
+    );
+    expect(Result.isFailure(badOptional)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(badOptional)).join("\n")).toContain("optional must be a boolean");
+
+    // Collision between resourceArguments and args
+    const argCollision = validate(
+      Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "publish",
+        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+        args: { repository: v.string() },
+        returns: v.null(),
+      }),
+    );
+    expect(Result.isFailure(argCollision)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(argCollision)).join("\n")).toContain("collides with resourceTypes.package.setup.resourceArguments.repository");
+
+    // Reserved & prototype keys in setup.args (using Object.fromEntries so __proto__ is an own enumerable property)
+    for (const badExtraArg of ["id", "connection", "spec", "class", "__proto__", "constructor", "prototype", "bad-name"]) {
+      const res = validate(
+        Option.some({
+          ...SETUP_DEFAULTS,
+          requires: "publish",
+          resourceArguments: [],
+          args: Object.fromEntries([[badExtraArg, v.string()]]),
+          returns: v.null(),
+        }),
+      );
+      expect(Result.isFailure(res)).toBe(true);
+    }
+
+    // Invalid arg validator & non-object args
+    const badArgValidator = validate(
+      Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "publish",
+        resourceArguments: [],
+        args: { workflowFile: "not-a-validator" },
+        returns: v.null(),
+      }),
+    );
+    expect(Result.isFailure(badArgValidator)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(badArgValidator)).join("\n")).toContain("is not a Convex validator");
+
+    expect(
+      Result.isFailure(validate(Option.some({ requires: "publish", authorizeOn: "resource", resourceArguments: [], args: "bad", returns: v.null() }))),
+    ).toBe(true);
+
+    // Invalid return validator & optional return validator
+    expect(Result.isFailure(validate(Option.some({ ...SETUP_DEFAULTS, requires: "publish", resourceArguments: [], returns: { type: "string" } })))).toBe(true);
+
+    const optionalReturn = validate(
+      Option.some({
+        ...SETUP_DEFAULTS,
+        requires: "publish",
+        resourceArguments: [],
+        returns: v.optional(v.string()),
+      }),
+    );
+    expect(Result.isFailure(optionalReturn)).toBe(true);
+    expect(Option.getOrThrow(Result.getFailure(optionalReturn)).join("\n")).toContain("cannot be an optional Convex validator");
+
+    // Non-array resourceArguments
+    expect(Result.isFailure(validate(Option.some({ ...SETUP_DEFAULTS, requires: "publish", resourceArguments: "not-an-array", returns: v.null() })))).toBe(
+      true,
+    );
+  });
+
+  test.each([
+    { name: "repository", valid: true },
+    { name: "workflowFile_1", valid: true },
+    { name: "$ref", valid: true },
+    { name: "package", valid: false },
+    { name: "class", valid: false },
+    { name: "__proto__", valid: false },
+    { name: "constructor", valid: false },
+    { name: "prototype", valid: false },
+    { name: "my-arg", valid: false },
+    { name: "1arg", valid: false },
+    { name: "", valid: false },
+  ])("ArgumentNameSchema & isValidArgumentName handle $name -> $valid", ({ name, valid }) => {
+    expect(isValidArgumentName(name)).toBe(valid);
+    expect(Result.isSuccess(Schema.decodeUnknownResult(ArgumentNameSchema)(name))).toBe(valid);
+  });
+
+  test("SerializedSetupSchema rejects duplicate, colliding, reserved, and prototype names on direct decode", () => {
+    const valid = {
+      requires: "publish",
+      resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+      args: { environment: { fieldType: { type: "string" }, optional: false } },
+      returns: { type: "null" },
+    };
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedSetupSchema)(valid))).toBe(true);
+
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(SerializedSetupSchema)({
+          ...valid,
+          resourceArguments: [
+            { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
+            { argument: "repository", provider: "git-host", resourceType: "repository", optional: true },
+          ],
+        }),
+      ),
+    ).toBe(true);
+
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(SerializedSetupSchema)({
+          ...valid,
+          args: { repository: { fieldType: { type: "string" }, optional: false } },
+        }),
+      ),
+    ).toBe(true);
+
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(SerializedSetupSchema)({
+          ...valid,
+          resourceArguments: [{ argument: "id", provider: "git-host", resourceType: "repository", optional: false }],
+        }),
+      ),
+    ).toBe(true);
+
+    const protoArgs: unknown = JSON.parse('{"__proto__":{"fieldType":{"type":"string"},"optional":false}}');
+    expect(
+      Result.isFailure(
+        Schema.decodeUnknownResult(SerializedSetupSchema)({
+          ...valid,
+          args: protoArgs,
+        }),
+      ),
+    ).toBe(true);
   });
 });

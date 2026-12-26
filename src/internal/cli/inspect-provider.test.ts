@@ -22,13 +22,10 @@ afterEach(() => {
 
 const runFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) => Effect.runPromise(pipe(effect, Effect.provide(BunFileSystem.layer)));
 
-const writeFixture = (name: string, entrySource: string): string => {
+const writeFixture = (name: string, entrySource: string, packageName = `jive-resource-provider-${name}`): string => {
   const dir = join(SCRATCH_ROOT, name);
   mkdirSync(join(dir, BUILT_BASE_DIR, "dist"), { recursive: true });
-  writeFileSync(
-    join(dir, BUILT_MANIFEST_PATH),
-    `${Formatter.formatJson({ name: `jive-resource-provider-${name}`, version: "0.1.0", files: ["dist", "src"] }, { space: 2 })}\n`,
-  );
+  writeFileSync(join(dir, BUILT_MANIFEST_PATH), `${Formatter.formatJson({ name: packageName, version: "0.1.0", files: ["dist", "src"] }, { space: 2 })}\n`);
   writeFileSync(join(dir, BUILT_ENTRY_PATH), entrySource);
   return dir;
 };
@@ -298,5 +295,78 @@ export const backendHostWithDeployments = defineResourceProvider({
     await expect(
       runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-backend-host-conflict", maybeConfiguredKind: Option.none() })),
     ).rejects.toThrow("conflicts with superset export");
+  });
+
+  test("round-trips a built provider declaring cross-resource setup on package-registry.package", async () => {
+    const publicIndexUrl = pathToFileURL(resolve(import.meta.dir, "../../index.ts")).href;
+    const dir = writeFixture(
+      "package-registry-setup",
+      `import { v } from "convex/values";
+import { defineResourceProvider, defineResourceType, ensuredOf, segmentedId, SETUP_DEFAULTS } from ${JSON.stringify(publicIndexUrl)};
+
+const packageId = segmentedId({
+  parts: [
+    { name: "organization", allowed: /^[a-z0-9-]+$/ },
+    { name: "name", allowed: /^[a-z0-9._-]+$/ },
+  ],
+  ignoresCase: false,
+  reach: "organization",
+});
+
+const packageResource = v.object({ id: v.string(), organization: v.string(), name: v.string() });
+
+export const packageRegistry = defineResourceProvider({
+  kind: "package-registry",
+  resourceTypes: {
+    package: defineResourceType({
+      module: "packages",
+      label: "Packages",
+      description: "Published packages",
+      spec: v.object({ organization: v.string(), name: v.string() }),
+      resource: packageResource,
+      changes: v.object({}),
+      parent: v.object({}),
+      id: packageId,
+      createdIn: { id: packageId, readId: packageId.fromParts, write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
+      permissions: ["read", "publish"],
+      requires: { create: "publish", get: "read", list: "read", update: "publish", remove: "publish" },
+      setup: {
+        ...SETUP_DEFAULTS,
+        requires: "publish",
+        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+        args: {
+          workflowFile: v.optional(v.string()),
+          environment: v.optional(v.string()),
+        },
+        returns: ensuredOf(packageResource),
+      },
+      operations: {},
+    }),
+  },
+});
+`,
+      "jive-resource-provider-package-registry",
+    );
+
+    const manifest = await runFs(
+      inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-package-registry", maybeConfiguredKind: Option.none() }),
+    );
+    expect(manifest.kind).toBe("package-registry");
+    const pkgType = Option.getOrThrow(Option.fromUndefinedOr(manifest.resourceTypes[0]));
+    const setup = Option.getOrThrow(pkgType.setup);
+    expect(setup.requires).toBe("publish");
+    expect(setup.authorizeAt).toEqual(Option.none());
+    expect(setup.resourceArguments).toEqual([{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }]);
+    expect(setup.args).toEqual({
+      workflowFile: { fieldType: { type: "string" }, optional: true },
+      environment: { fieldType: { type: "string" }, optional: true },
+    });
+
+    await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
+    const published = await runFs(readPublishedResourceProviderManifest(dir));
+    expect(published).toEqual(manifest);
+    await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
   });
 });

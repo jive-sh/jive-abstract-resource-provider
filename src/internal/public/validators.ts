@@ -36,6 +36,30 @@ export const job = v.object({
 /** One resource type of one provider (`{ provider: "git-host", resourceType: "repository" }`): what a sign-in requests. */
 export const resourceTypeRef = v.object({ provider: v.string(), resourceType: v.string() });
 
+/**
+ * A reference to a specific resource instance of one provider (`{ provider: "git-host", resourceType: "repository",
+ * id: "acme/site" }`), passed to cross-resource `setup` actions when an organization wires resources together.
+ */
+export const resourceRef = v.object({
+  provider: v.string(),
+  resourceType: v.string(),
+  id: v.string(),
+  /** Concrete system serving the linked resource (e.g. "github"), when known to the caller. */
+  system: v.optional(v.string()),
+  /** Parsed ID parts of the linked resource (e.g. `{ organization: "acme", name: "site" }`), when available. */
+  parts: v.optional(v.record(v.string(), v.string())),
+});
+
+/** A {@link resourceRef} narrowed to one `<provider>.<resourceType>` pair, used for typed `setup` resource arguments. */
+export const resourceRefOf = <const Provider extends string, const ResourceType extends string>(provider: Provider, resourceType: ResourceType) =>
+  v.object({
+    provider: v.literal(provider),
+    resourceType: v.literal(resourceType),
+    id: v.string(),
+    system: v.optional(v.string()),
+    parts: v.optional(v.record(v.string(), v.string())),
+  });
+
 /** A resource type a connector's sign-in may request, with the provider's words for it and the permissions it brings. */
 export const offer = v.object({
   provider: v.string(),

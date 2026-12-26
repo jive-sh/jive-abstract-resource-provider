@@ -1,32 +1,34 @@
 import type { DefaultFunctionArgs, FunctionReference } from "convex/server";
-import type { GenericValidator, Infer, ObjectType, PropertyValidators } from "convex/values";
-import { Record, type Option } from "effect";
+import { v, type GenericValidator, type Infer, type ObjectType, type PropertyValidators } from "convex/values";
+import { Option, Record } from "effect";
 import type { IdFormat, ParsedId } from "./ids";
-import type {
-  caller,
-  connected,
-  connection,
-  connectionStatus,
-  credentialRequest,
-  disconnectArguments,
-  disconnected,
-  ensuredOf,
-  exportedConnectionIfAny,
-  grant,
-  importedConnection,
-  issued,
-  job,
-  listedOf,
-  missing,
-  noArguments,
-  nothing,
-  offer,
-  organizationConnection,
-  personNeeded,
-  refused,
-  requestArguments,
-  resourceTypeRef,
-  unavailable,
+import {
+  resourceRefOf,
+  type caller,
+  type connected,
+  type connection,
+  type connectionStatus,
+  type credentialRequest,
+  type disconnectArguments,
+  type disconnected,
+  type ensuredOf,
+  type exportedConnectionIfAny,
+  type grant,
+  type importedConnection,
+  type issued,
+  type job,
+  type listedOf,
+  type missing,
+  type noArguments,
+  type nothing,
+  type offer,
+  type organizationConnection,
+  type personNeeded,
+  type refused,
+  type requestArguments,
+  type resourceRef,
+  type resourceTypeRef,
+  type unavailable,
 } from "./validators";
 
 /**
@@ -49,6 +51,7 @@ export interface ResourceTypeDefinition<
   IdParts extends string = string,
   CreatedInParts extends string = string,
   ListedInParts extends string = string,
+  Setup extends SetupDefinition<Permission> = SetupDefinition<Permission>,
 > {
   /** The component's module for the type, plural: "repositories". A module is a file, so it is a JavaScript identifier. */
   readonly module: string;
@@ -98,9 +101,59 @@ export interface ResourceTypeDefinition<
     readonly update: Permission;
     readonly remove: Permission;
   };
-  /** The type's own functions, beyond the five every type has. */
+  /**
+   * Optional idempotent deploy-time `setup` contract for wiring this resource with linked generic resources from other
+   * providers (e.g. wiring `package-registry.package` to `git-host.repository`) when an organization deploys.
+   */
+  readonly setup: Option.Option<Setup>;
+  /** The type's own functions, beyond the five every type has (and optional `setup`). */
   readonly operations: Operations;
 }
+
+/**
+ * One linked generic resource (`<provider>.<resourceType>`) passed to a resource type's `setup` action when an
+ * organization wires resources across providers.
+ */
+export interface SetupResourceArgument<
+  Argument extends string = string,
+  Provider extends string = string,
+  ResourceType extends string = string,
+  Optional extends boolean = boolean,
+> {
+  /** Argument name on the `setup` call (a valid non-reserved JavaScript identifier). */
+  readonly argument: Argument;
+  /** Generic resource provider kind in lowercase kebab-case (e.g. `"git-host"`). */
+  readonly provider: Provider;
+  /** Resource type name on that provider (e.g. `"repository"`). */
+  readonly resourceType: ResourceType;
+  /** Whether the linked resource may be omitted when calling `setup` (`false` means required). */
+  readonly optional: Optional;
+}
+
+/**
+ * Optional idempotent deploy-time `setup` contract declared on a resource type. One acts on a resource and takes no extra
+ * non-resource arguments unless it says so, so spread `SETUP_DEFAULTS` first.
+ */
+export interface SetupDefinition<
+  Permission extends string = string,
+  ResourceArguments extends ReadonlyArray<SetupResourceArgument> = ReadonlyArray<SetupResourceArgument>,
+  Args extends PropertyValidators = PropertyValidators,
+  Returns extends GenericValidator = GenericValidator,
+> {
+  /** Which permission the caller needs on this resource to run `setup`. */
+  readonly requires: Permission;
+  /** What `id` names: a resource, or the place one is created in, where `setup` needs a grant naming that exact place. */
+  readonly authorizeOn: "resource" | "createdIn";
+  /** Linked generic resources (`<provider>.<resourceType>`) passed to `setup`. */
+  readonly resourceArguments: ResourceArguments;
+  /** Extra typed arguments beside `id` and `resourceArguments`. */
+  readonly args: Args;
+  /** What `setup` returns (for example, `ensuredOf(resource)` or a custom result union). */
+  readonly returns: Returns;
+}
+
+/** What most `setup` contracts say: `id` names a resource, and there are no extra non-resource arguments. */
+export const SETUP_DEFAULTS = { authorizeOn: "resource", args: {} } as const satisfies Pick<SetupDefinition, "authorizeOn" | "args">;
 
 /**
  * A function of a resource type that is none of `create`, `get`, `list`, `update` and `remove`. One acts on a resource and
@@ -135,8 +188,42 @@ export const defineResourceProvider = <const Definition extends ResourceProvider
 /** Alias of {@link defineResourceProvider}. */
 export const defineProvider = defineResourceProvider;
 
-/** Declares one of a provider's resource types, with its functions typed by its spec, parent, changes and ids. */
-export const defineResourceType = <
+type ResourceTypeInput<
+  Spec extends Shape,
+  Resource extends Shape,
+  Changes extends Shape,
+  Parent extends Shape,
+  Permission extends string,
+  Operations extends Readonly<Record<string, OperationDefinition<Permission>>>,
+  IdParts extends string,
+  CreatedInParts extends string,
+  ListedInParts extends string,
+  Module extends string,
+> = Omit<ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never>, "setup"> & {
+  readonly module: Module;
+};
+
+/** Declares one of a provider's resource types, with its functions typed by its spec, parent, changes, ids, and optional `setup`. */
+export function defineResourceType<
+  Spec extends Shape,
+  Resource extends Shape,
+  Changes extends Shape,
+  Parent extends Shape,
+  const Permission extends string,
+  const Operations extends Readonly<Record<string, OperationDefinition<Permission>>>,
+  IdParts extends string,
+  CreatedInParts extends string,
+  ListedInParts extends string,
+  const Module extends string,
+  const Setup extends SetupDefinition<Permission>,
+>(
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
+    readonly setup: Setup;
+  },
+): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup> & {
+  readonly module: Module;
+};
+export function defineResourceType<
   Spec extends Shape,
   Resource extends Shape,
   Changes extends Shape,
@@ -148,9 +235,58 @@ export const defineResourceType = <
   ListedInParts extends string,
   const Module extends string,
 >(
-  type: ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts> & { readonly module: Module },
-): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts> & { readonly module: Module } =>
-  type;
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module>,
+): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never> & {
+  readonly module: Module;
+};
+export function defineResourceType(
+  type: Omit<ResourceTypeDefinition, "setup"> | (Omit<ResourceTypeDefinition, "setup"> & { readonly setup: SetupDefinition }),
+): ResourceTypeDefinition {
+  if ("setup" in type) {
+    return { ...type, setup: Option.some(type.setup) };
+  }
+  return { ...type, setup: Option.none() };
+}
+
+/** A reference to a specific linked resource instance of any provider, as passed to `setup`. */
+export type ResourceRef = Infer<typeof resourceRef>;
+
+/** A {@link ResourceRef} narrowed to one `<Provider>.<ResourceType>` pair. */
+export type ResourceRefOf<Provider extends string = string, ResourceType extends string = string> = Infer<
+  ReturnType<typeof resourceRefOf<Provider, ResourceType>>
+>;
+
+type SetupResourceArgEntry<Entry> = Entry extends {
+  readonly argument: infer Arg extends string;
+  readonly provider: infer Provider extends string;
+  readonly resourceType: infer ResourceType extends string;
+  readonly optional: infer Optional extends boolean;
+}
+  ? true extends Optional
+    ? ObjectType<{ readonly [Key in Arg]: ReturnType<typeof v.optional<ReturnType<typeof resourceRefOf<Provider, ResourceType>>>> }>
+    : ObjectType<{ readonly [Key in Arg]: ReturnType<typeof resourceRefOf<Provider, ResourceType>> }>
+  : unknown;
+
+type SetupResourceArgs<ResourceArguments extends ReadonlyArray<SetupResourceArgument>> = UnionToIntersection<SetupResourceArgEntry<ResourceArguments[number]>>;
+
+/** A `setup` operation's own arguments by name (its linked `resourceArguments` plus its extra `args`), as its handler gets them. */
+export type SetupArgs<Setup extends SetupDefinition> = [Setup["resourceArguments"][number]] extends [never]
+  ? ObjectType<Setup["args"]>
+  : WireArgs<SetupResourceArgs<Setup["resourceArguments"]> & ObjectType<Setup["args"]>>;
+
+/**
+ * Builds the Convex property validators for a `setup` operation's own arguments (combining its typed
+ * `resourceArguments` with its extra `args`). Connectors spread this alongside `{ connection, caller, id }` so runtime
+ * validation, `convex codegen`, and `ResourceTypeApi` share one single source of truth.
+ */
+export const setupArgValidators = (setup: SetupDefinition): PropertyValidators => {
+  const validators: Record<string, GenericValidator> = { ...setup.args };
+  for (const { argument, provider, resourceType, optional } of setup.resourceArguments) {
+    const refValidator = resourceRefOf(provider, resourceType);
+    validators[argument] = optional ? v.optional(refValidator) : refValidator;
+  }
+  return validators;
+};
 
 /** An operation's own arguments by name, as its handler gets them. */
 export type OperationArgs<Operation extends OperationDefinition> = ObjectType<Operation["args"]>;
@@ -171,8 +307,9 @@ type Caller = Infer<typeof caller>;
 
 type WireArgs<T> = { -readonly [Field in keyof T]: T[Field] };
 
-/** What every function of a resource type takes and answers. `caller` is who asks: its grant is checked first. */
-export type ResourceTypeApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = {
+type SetupOf<Type extends ResourceTypeDefinition> = Type["setup"] extends Option.Option<infer Setup extends SetupDefinition> ? Setup : never;
+
+type ResourceCrudApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = {
   create: Action<Name, { connection: Connection; caller: Caller; spec: Infer<Type["spec"]> }, Infer<ReturnType<typeof ensuredOf<Type["resource"]>>>>;
   get: Action<
     Name,
@@ -194,13 +331,30 @@ export type ResourceTypeApi<Type extends ResourceTypeDefinition, Name extends Co
     { connection: Connection; caller: Caller; id: string },
     { status: "removed" } | Infer<typeof missing> | Infer<typeof personNeeded> | Infer<typeof refused>
   >;
-} & {
+};
+
+type ResourceOperationsApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = {
   [Operation in keyof Type["operations"]]: Action<
     Name,
     WireArgs<{ connection: Connection; caller: Caller; id: string } & OperationArgs<Type["operations"][Operation]>>,
     Infer<Type["operations"][Operation]["returns"]> | Infer<typeof refused>
   >;
 };
+
+/** What every function of a resource type takes and answers. `caller` is who asks: its grant is checked first. */
+export type ResourceTypeApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = [SetupOf<Type>] extends [never]
+  ? ResourceCrudApi<Type, Name> & ResourceOperationsApi<Type, Name>
+  : SetupOf<Type> extends infer Setup extends SetupDefinition
+    ? SetupDefinition extends Setup
+      ? ResourceCrudApi<Type, Name> & ResourceOperationsApi<Type, Name>
+      : ResourceCrudApi<Type, Name> & {
+          setup: Action<
+            Name,
+            WireArgs<{ connection: Connection; caller: Caller; id: string } & SetupArgs<Setup>>,
+            Infer<Setup["returns"]> | Infer<typeof refused>
+          >;
+        } & ResourceOperationsApi<Type, Name>
+    : ResourceCrudApi<Type, Name> & ResourceOperationsApi<Type, Name>;
 
 /**
  * The connection module every connector has. The component keeps each connection sealed and every grant, and no
