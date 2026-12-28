@@ -64,7 +64,6 @@ export {
   job,
   listedOf,
   missing,
-  offer,
   passkeyApproval,
   personNeeded,
   refused,

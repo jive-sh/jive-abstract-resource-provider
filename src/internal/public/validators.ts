@@ -63,15 +63,6 @@ export const resourceRefOf = <const Provider extends string, const ResourceType 
     immutableId: v.optional(v.string()),
   });
 
-/** A resource type a connector's sign-in may request, with the provider's words for it and the permissions it brings. */
-export const offer = v.object({
-  provider: v.string(),
-  resourceType: v.string(),
-  label: v.string(),
-  description: v.string(),
-  permissions: v.array(v.string()),
-});
-
 /**
  * What the outside system is asked for, in its own terms: OAuth scopes, a Cloudflare API token's permission groups (as
  * `scopes`), and any other value the sign-in sends (`parameters`, such as an npm token's type).

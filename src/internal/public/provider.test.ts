@@ -171,8 +171,10 @@ describe("provider DSL", () => {
 
     type BucketHasSetup = "setup" extends keyof StoreApi["buckets"] ? true : false;
     type PackageHasSetup = "setup" extends keyof RegistryApi["packages"] ? true : false;
+    type ConnectionHasOffers = "offers" extends keyof StoreApi["connection"] ? true : false;
     const _bucketHasSetup: BucketHasSetup = false;
     const _packageHasSetup: PackageHasSetup = true;
+    const _connectionHasOffers: ConnectionHasOffers = false;
 
     type PackageSetup = typeof packageRegistry.resourceTypes.package.setup extends Option.Option<infer Setup> ? Setup : never;
     type PackageSetupArgs = SetupArgs<PackageSetup>;
@@ -258,6 +260,7 @@ describe("provider DSL", () => {
 
     expect(_bucketHasSetup).toBe(false);
     expect(_packageHasSetup).toBe(true);
+    expect(_connectionHasOffers).toBe(false);
     expect(_assertModules).toBe("buckets");
     expect(_assertConnection).toBe("connection");
     expect(_assertReturn.status).toBe("ready");
@@ -283,6 +286,13 @@ describe("provider DSL", () => {
     expect(generatedSetupArgs.kind).toBe("object");
     expect(typeof _assertSetupMatchesCodegen).toBe("function");
     expect(typeof _assertMultiSetup).toBe("function");
+  });
+
+  test("does not export an offer validator from validators or the public entry", async () => {
+    const publicExports: Record<string, unknown> = await import("../../index");
+    const validatorExports: Record<string, unknown> = await import("./validators");
+    expect(Record.has(publicExports, "offer")).toBe(false);
+    expect(Record.has(validatorExports, "offer")).toBe(false);
   });
 
   /** Evaluates a serialized Convex validator against a runtime value (object, record, string, literal). */

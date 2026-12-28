@@ -21,7 +21,6 @@ import {
   type missing,
   type noArguments,
   type nothing,
-  type offer,
   type organizationConnection,
   type personNeeded,
   type refused,
@@ -428,8 +427,6 @@ export type ConnectionApi<Name extends ComponentName> = {
   >;
   /** What the system is asked for to cover `requested`, and what the credential it issues can do, before any sign-in. */
   request: Query<Name, Infer<typeof requestArguments>, Infer<typeof credentialRequest> | Infer<typeof refused>>;
-  /** Every resource type a sign-in may request, with the words a connector's page shows for it. */
-  offers: Query<Name, Infer<typeof noArguments>, Array<Infer<typeof offer>>>;
   status: Query<Name, { connection: Connection; organization: string }, Infer<typeof connectionStatus> | Infer<typeof missing>>;
   disconnect: Action<Name, Infer<typeof disconnectArguments>, Infer<typeof disconnected> | Infer<typeof refused> | Infer<typeof missing>>;
   ofOrganization: Query<Name, { organization: string }, { status: "connected"; connection: Connection } | Infer<typeof missing> | Infer<typeof refused>>;
