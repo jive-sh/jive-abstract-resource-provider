@@ -1,6 +1,6 @@
 import type { DefaultFunctionArgs, FunctionReference } from "convex/server";
 import { v, type GenericValidator, type Infer, type ObjectType, type PropertyValidators } from "convex/values";
-import { Option, Record } from "effect";
+import { Option, Predicate, Record } from "effect";
 import type { IdFormat, ParsedId } from "./ids";
 import {
   resourceRefOf,
@@ -155,11 +155,10 @@ export interface SetupDefinition<
 /** What most `setup` contracts say: `id` names a resource, and there are no extra non-resource arguments. */
 export const SETUP_DEFAULTS = { authorizeOn: "resource", args: {} } as const satisfies Pick<SetupDefinition, "authorizeOn" | "args">;
 
-/**
- * A function of a resource type that is none of `create`, `get`, `list`, `update` and `remove`. One acts on a resource and
- * names no other id unless it says so, so spread `OPERATION_DEFAULTS` first.
- */
-export interface OperationDefinition<Permission extends string = string> {
+/** How a custom resource operation executes inside a Convex connector component. Defaults to `"action"` when omitted. */
+export type OperationExecution = "action" | "mutation" | "query";
+
+interface OperationCommon<Permission extends string = string> {
   /** The operation's arguments beside `id`, which every operation takes. */
   readonly args: PropertyValidators;
   readonly returns: GenericValidator;
@@ -170,8 +169,33 @@ export interface OperationDefinition<Permission extends string = string> {
   readonly idArguments: ReadonlyArray<{ readonly argument: string; readonly resourceType: string; readonly permission: string }>;
 }
 
-/** What most operations say: `id` names a resource, and no other argument is an id. */
-export const OPERATION_DEFAULTS = { authorizeOn: "resource", idArguments: [] } as const satisfies Pick<OperationDefinition, "authorizeOn" | "idArguments">;
+/**
+ * A function of a resource type that is none of `create`, `get`, `list`, `update` and `remove`. One acts on a resource,
+ * executes as a Convex `"action"`, and names no other id unless it says so, so spread `OPERATION_DEFAULTS` first.
+ *
+ * Set `execution: "mutation"` for ACID Convex database mutations, or `execution: "query"` (optionally with
+ * `watchable: true` for live reactive subscriptions) for read-only Convex queries. `watchable` is only allowed when
+ * `execution` is `"query"`.
+ */
+export type OperationDefinition<Permission extends string = string> =
+  | OperationCommon<Permission>
+  | (OperationCommon<Permission> & { readonly execution: "action" })
+  | (OperationCommon<Permission> & { readonly execution: "mutation" })
+  | (OperationCommon<Permission> & { readonly execution: "query" })
+  | (OperationCommon<Permission> & { readonly execution: "query"; readonly watchable: boolean });
+
+/** What most operations say: `id` names a resource, and no other argument is an id. `execution` defaults to `"action"`. */
+export const OPERATION_DEFAULTS = { authorizeOn: "resource", idArguments: [] } as const satisfies Pick<OperationCommon, "authorizeOn" | "idArguments">;
+
+const isOperationExecution = (value: unknown): value is OperationExecution => value === "action" || value === "mutation" || value === "query";
+
+/** An operation's execution kind, defaulting to `"action"` when omitted. */
+export const operationExecutionOf = (operation: OperationDefinition): OperationExecution =>
+  Predicate.hasProperty(operation, "execution") && isOperationExecution(operation.execution) ? operation.execution : "action";
+
+/** Whether an operation is a watchable query (eligible for reactive live subscriptions). */
+export const isWatchableOperation = (operation: OperationDefinition): boolean =>
+  operationExecutionOf(operation) === "query" && Predicate.hasProperty(operation, "watchable") && operation.watchable === true;
 
 export interface ResourceProviderDefinition {
   /** The provider's name, e.g. "git-host", which a workflow names its resources by (`{ provider, type }`). */
@@ -242,6 +266,30 @@ export function defineResourceType<
 export function defineResourceType(
   type: Omit<ResourceTypeDefinition, "setup"> | (Omit<ResourceTypeDefinition, "setup"> & { readonly setup: SetupDefinition }),
 ): ResourceTypeDefinition {
+  if (Predicate.isObject(type.operations)) {
+    for (const [operationName, operation] of Object.entries<unknown>(type.operations)) {
+      if (!Predicate.isObject(operation)) continue;
+      let effectiveExecution: OperationExecution = "action";
+      if (Predicate.hasProperty(operation, "execution")) {
+        if (!isOperationExecution(operation.execution)) {
+          throw new Error(
+            `operation "${operationName}" of "${type.module}" has invalid execution ${JSON.stringify(operation.execution)}: expected "action", "mutation", or "query"`,
+          );
+        }
+        effectiveExecution = operation.execution;
+      }
+      if (Predicate.hasProperty(operation, "watchable")) {
+        if (typeof operation.watchable !== "boolean") {
+          throw new Error(`operation "${operationName}" of "${type.module}" has non-boolean watchable (${JSON.stringify(operation.watchable)})`);
+        }
+        if (effectiveExecution !== "query") {
+          throw new Error(
+            `operation "${operationName}" of "${type.module}" sets watchable, which is only allowed when execution is "query" (got "${effectiveExecution}")`,
+          );
+        }
+      }
+    }
+  }
   if ("setup" in type) {
     return { ...type, setup: Option.some(type.setup) };
   }
@@ -333,9 +381,19 @@ type ResourceCrudApi<Type extends ResourceTypeDefinition, Name extends Component
   >;
 };
 
+type OperationExecutionOf<Operation> = Operation extends { readonly execution: infer Execution extends OperationExecution } ? Execution : "action";
+
+type OperationFunction<
+  Name extends ComponentName,
+  Execution extends OperationExecution,
+  TArgs extends DefaultFunctionArgs,
+  Returns,
+> = Execution extends "mutation" ? Mutation<Name, TArgs, Returns> : Execution extends "query" ? Query<Name, TArgs, Returns> : Action<Name, TArgs, Returns>;
+
 type ResourceOperationsApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = {
-  [Operation in keyof Type["operations"]]: Action<
+  [Operation in keyof Type["operations"]]: OperationFunction<
     Name,
+    OperationExecutionOf<Type["operations"][Operation]>,
     WireArgs<{ connection: Connection; caller: Caller; id: string } & OperationArgs<Type["operations"][Operation]>>,
     Infer<Type["operations"][Operation]["returns"]> | Infer<typeof refused>
   >;

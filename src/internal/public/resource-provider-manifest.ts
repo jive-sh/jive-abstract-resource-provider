@@ -1,6 +1,6 @@
 import { Array as Arr, Equal, Option, Predicate, Record, Result, Schema } from "effect";
 import { getSegmentedIdExample, getSegmentedIdMetadata, isSafeId, matchesWhole, type IdFormat, type ParsedId, type SegmentedIdMetadata } from "./ids";
-import type { OperationDefinition, ResourceProviderDefinition, ResourceTypeDefinition, SetupDefinition } from "./provider";
+import type { OperationDefinition, OperationExecution, ResourceProviderDefinition, ResourceTypeDefinition, SetupDefinition } from "./provider";
 import {
   isConvexValidator,
   SerializedObjectFieldSchema,
@@ -193,15 +193,32 @@ export const SerializedSetupSchema = Schema.Struct({
 );
 export type SerializedSetup = typeof SerializedSetupSchema.Type;
 
+export const OperationExecutionSchema = Schema.Literals(["action", "mutation", "query"]).annotate({
+  description:
+    'How a custom resource operation executes in a Convex connector component ("action", "mutation", or "query"). Defaults to "action" when omitted.',
+});
+
 export const SerializedOperationSchema = Schema.Struct({
   name: IdentifierSchema,
   requires: Schema.NonEmptyString,
   /** Set for an operation whose definition says `authorizeOn: "createdIn"`. */
   authorizeAt: Schema.OptionFromOptionalKey(Schema.Literal("createdIn")),
+  /** Set for an operation whose execution kind is non-default (`"mutation"` or `"query"`); absent means `"action"`. */
+  execution: Schema.OptionFromOptionalKey(OperationExecutionSchema),
+  /** Set when a `"query"` operation supports reactive live subscriptions (`watchable: true`). */
+  watchable: Schema.OptionFromOptionalKey(Schema.Boolean),
   idArguments: Schema.Array(SerializedIdArgumentSchema),
   args: Schema.Record(Schema.String, SerializedObjectFieldSchema),
   returns: SerializedValidatorSchema,
-});
+}).check(
+  Schema.makeFilter((operation) => {
+    const effectiveExecution = Option.getOrElse(operation.execution, () => "action" as const);
+    if (Option.isSome(operation.watchable) && effectiveExecution !== "query") {
+      return `operations.${operation.name}.watchable is only allowed when execution is "query"`;
+    }
+    return true;
+  }),
+);
 export type SerializedOperation = typeof SerializedOperationSchema.Type;
 
 export const SerializedResourceTypeSchema = Schema.Struct({
@@ -673,10 +690,14 @@ const validateSetupResourceArguments = (
   return { resourceArguments, names };
 };
 
-const OPERATION_FIELDS = Object.keys({ args: true, returns: true, requires: true, authorizeOn: true, idArguments: true } satisfies Record<
-  keyof OperationDefinition,
-  true
->);
+const OPERATION_FIELDS = [
+  ...Object.keys({ args: true, returns: true, requires: true, authorizeOn: true, idArguments: true } satisfies Record<
+    keyof Pick<OperationDefinition, "args" | "returns" | "requires" | "authorizeOn" | "idArguments">,
+    true
+  >),
+  "execution",
+  "watchable",
+] as const;
 const SETUP_FIELDS = Object.keys({ requires: true, authorizeOn: true, resourceArguments: true, args: true, returns: true } satisfies Record<
   keyof SetupDefinition,
   true
@@ -831,6 +852,29 @@ const validateOperation = (
     problems.push(`${label}.authorizeOn must be "resource" or "createdIn"`);
   }
 
+  const maybeRawExecution = Record.get(operation, "execution");
+  const isExecution = (value: unknown): value is OperationExecution => value === "action" || value === "mutation" || value === "query";
+  let effectiveExecution: OperationExecution = "action";
+  if (Option.isSome(maybeRawExecution)) {
+    if (isExecution(maybeRawExecution.value)) {
+      effectiveExecution = maybeRawExecution.value;
+    } else {
+      problems.push(`${label}.execution must be "action", "mutation", or "query"`);
+    }
+  }
+
+  const maybeRawWatchable = Record.get(operation, "watchable");
+  let watchable = false;
+  if (Option.isSome(maybeRawWatchable)) {
+    if (typeof maybeRawWatchable.value !== "boolean") {
+      problems.push(`${label}.watchable must be a boolean`);
+    } else if (effectiveExecution !== "query") {
+      problems.push(`${label}.watchable is only allowed when ${label}.execution is "query"`);
+    } else {
+      watchable = maybeRawWatchable.value;
+    }
+  }
+
   const serializeArgs = (): Option.Option<SerializedOperation["args"]> => {
     if (!Predicate.isObject(operation.args)) {
       problems.push(`${label}.args must be a record of Convex validators`);
@@ -849,6 +893,8 @@ const validateOperation = (
     name,
     requires: operation.requires,
     authorizeAt: operation.authorizeOn === "createdIn" ? Option.some("createdIn") : Option.none(),
+    execution: effectiveExecution === "action" ? Option.none() : Option.some(effectiveExecution),
+    watchable: watchable ? Option.some(true) : Option.none(),
     idArguments,
     ...validators,
   }));

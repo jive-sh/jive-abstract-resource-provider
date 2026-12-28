@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { v } from "convex/values";
-import { Option, Result, Schema } from "effect";
+import { Array as Arr, Option, Result, Schema } from "effect";
 import { resourceProvider as sampleProvider } from "../../template/src/index";
 import samplePackageJson from "../../template/package.json";
 import { segmentedId, segmentedIdWithExample, type IdFormat } from "./ids";
@@ -11,8 +11,10 @@ import {
   extractResourceProviderManifest,
   isValidArgumentName,
   isValidResourceTypeName,
+  OperationExecutionSchema,
   ResourceProviderManifestSchema,
   ResourceTypeNameSchema,
+  SerializedOperationSchema,
   SerializedSetupSchema,
   serializeSetup,
   validateResourceProvider,
@@ -346,14 +348,46 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
       name: "an operation written for 0.1, whose grant would otherwise be checked on the resource",
       exported: withProject({ operations: { ping: { authorizeAt: "createdIn", idArguments: [], args: {}, returns: v.null(), requires: "read" } } }),
       problems: [
-        `${P}.operations.ping.authorizeAt is no field of a definition, which has args, returns, requires, authorizeOn, idArguments`,
+        `${P}.operations.ping.authorizeAt is no field of a definition, which has args, returns, requires, authorizeOn, idArguments, execution, watchable`,
         `${P}.operations.ping.authorizeOn must be "resource" or "createdIn"`,
       ],
     },
     {
       name: "an operation that spreads the defaults and says what its id names the old way, which compiles",
       exported: withOperation({ authorizeAt: "createdIn" }),
-      problems: [`${P}.operations.ping.authorizeAt is no field of a definition, which has args, returns, requires, authorizeOn, idArguments`],
+      problems: [
+        `${P}.operations.ping.authorizeAt is no field of a definition, which has args, returns, requires, authorizeOn, idArguments, execution, watchable`,
+      ],
+    },
+    {
+      name: "an operation with an invalid execution kind",
+      exported: withOperation({ execution: "http" }),
+      problems: [`${P}.operations.ping.execution must be "action", "mutation", or "query"`],
+    },
+    {
+      name: "an action operation setting watchable",
+      exported: withOperation({ watchable: true }),
+      problems: [`${P}.operations.ping.watchable is only allowed when ${P}.operations.ping.execution is "query"`],
+    },
+    {
+      name: "an explicit action operation setting watchable",
+      exported: withOperation({ execution: "action", watchable: true }),
+      problems: [`${P}.operations.ping.watchable is only allowed when ${P}.operations.ping.execution is "query"`],
+    },
+    {
+      name: "a mutation operation setting watchable",
+      exported: withOperation({ execution: "mutation", watchable: true }),
+      problems: [`${P}.operations.ping.watchable is only allowed when ${P}.operations.ping.execution is "query"`],
+    },
+    {
+      name: "a mutation operation setting watchable false",
+      exported: withOperation({ execution: "mutation", watchable: false }),
+      problems: [`${P}.operations.ping.watchable is only allowed when ${P}.operations.ping.execution is "query"`],
+    },
+    {
+      name: "a query operation with a non-boolean watchable",
+      exported: withOperation({ execution: "query", watchable: "yes" }),
+      problems: [`${P}.operations.ping.watchable must be a boolean`],
     },
     {
       name: "arguments every call has",
@@ -1207,5 +1241,71 @@ describe("cross-resource setup contracts", () => {
         }),
       ),
     ).toBe(true);
+  });
+
+  test("serializes execution and watchable only when non-default and validates SerializedOperationSchema directly", () => {
+    const withExecutions = defineResourceProvider({
+      kind: "observability",
+      resourceTypes: {
+        project: defineResourceType({
+          module: "projects",
+          label: "Projects",
+          description: "Observability projects",
+          spec: v.object({ project: v.string() }),
+          resource: v.object({ id: v.string(), project: v.string() }),
+          changes: v.object({}),
+          parent: v.object({}),
+          id: projectId,
+          createdIn: { id: projectId, readId: projectId.fromParts, write: (_s, { parts }) => ({ project: parts.project }) },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["read", "write"],
+          requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+          operations: {
+            defaultAction: { ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read" },
+            explicitAction: { ...OPERATION_DEFAULTS, execution: "action", args: {}, returns: v.null(), requires: "read" },
+            mutateState: { ...OPERATION_DEFAULTS, execution: "mutation", args: { value: v.number() }, returns: v.boolean(), requires: "write" },
+            readState: { ...OPERATION_DEFAULTS, execution: "query", args: {}, returns: v.string(), requires: "read" },
+            readNotWatchable: { ...OPERATION_DEFAULTS, execution: "query", watchable: false, args: {}, returns: v.string(), requires: "read" },
+            watchState: { ...OPERATION_DEFAULTS, execution: "query", watchable: true, args: {}, returns: v.array(v.string()), requires: "read" },
+          },
+        }),
+      },
+    });
+
+    const manifest = Result.getOrThrow(extract({ observability: withExecutions }));
+    const json = published(manifest);
+    const ops = Option.getOrThrow(Arr.head(json.resourceTypes)).operations;
+    const opNamed = (name: string) => Option.getOrThrow(Arr.findFirst(ops, (op) => op.name === name));
+
+    expect("execution" in opNamed("defaultAction")).toBe(false);
+    expect("watchable" in opNamed("defaultAction")).toBe(false);
+    expect("execution" in opNamed("explicitAction")).toBe(false);
+    expect("watchable" in opNamed("explicitAction")).toBe(false);
+    expect(opNamed("mutateState")).toMatchObject({ execution: "mutation" });
+    expect("watchable" in opNamed("mutateState")).toBe(false);
+    expect(opNamed("readState")).toMatchObject({ execution: "query" });
+    expect("watchable" in opNamed("readState")).toBe(false);
+    expect(opNamed("readNotWatchable")).toMatchObject({ execution: "query" });
+    expect("watchable" in opNamed("readNotWatchable")).toBe(false);
+    expect(opNamed("watchState")).toMatchObject({ execution: "query", watchable: true });
+
+    // Round-trip decode via ResourceProviderManifestSchema.
+    expect(isDecodable(json)).toBe(true);
+    expect(Schema.decodeUnknownSync(Schema.fromJsonString(ResourceProviderManifestSchema))(JSON.stringify(json))).toEqual(manifest);
+
+    // Direct schema checks for OperationExecutionSchema and SerializedOperationSchema.
+    expect(Result.isSuccess(Schema.decodeUnknownResult(OperationExecutionSchema)("action"))).toBe(true);
+    expect(Result.isSuccess(Schema.decodeUnknownResult(OperationExecutionSchema)("mutation"))).toBe(true);
+    expect(Result.isSuccess(Schema.decodeUnknownResult(OperationExecutionSchema)("query"))).toBe(true);
+    expect(Result.isFailure(Schema.decodeUnknownResult(OperationExecutionSchema)("http"))).toBe(true);
+
+    const baseOp = { name: "watch", requires: "read", idArguments: [], args: {}, returns: { type: "null" } };
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedOperationSchema)(baseOp))).toBe(true);
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, execution: "query", watchable: true }))).toBe(true);
+    expect(Result.isFailure(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, watchable: true }))).toBe(true);
+    expect(Result.isFailure(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, execution: "action", watchable: true }))).toBe(true);
+    expect(Result.isFailure(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, execution: "mutation", watchable: true }))).toBe(true);
+    expect(Result.isFailure(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, execution: "mutation", watchable: false }))).toBe(true);
   });
 });

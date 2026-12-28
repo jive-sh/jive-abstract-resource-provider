@@ -8,11 +8,15 @@ import {
   defineResourceProvider,
   defineResourceType,
   getResourceType,
+  isWatchableOperation,
   OPERATION_DEFAULTS,
+  operationExecutionOf,
   SETUP_DEFAULTS,
   setupArgValidators,
   type ComponentName,
   type ConnectorComponentApi,
+  type OperationDefinition,
+  type OperationExecution,
   type ProviderComponentApi,
   type ProviderDefinition,
   type ResourceProviderDefinition,
@@ -391,5 +395,145 @@ describe("provider DSL", () => {
       environment: { optional: false },
       workflowFile: { optional: true },
     });
+  });
+
+  test("operation execution defaults to action and derives matching FunctionReference kinds for action, mutation, and query", () => {
+    const workpool = defineResourceProvider({
+      kind: "workpool",
+      resourceTypes: {
+        task: defineResourceType({
+          module: "tasks",
+          label: "Tasks",
+          description: "Workpool tasks",
+          spec: v.object({ account: v.string(), name: v.string() }),
+          resource: v.object({ id: v.string() }),
+          changes: v.object({}),
+          parent: v.object({}),
+          id: bucketId,
+          createdIn: { id: bucketId, readId: bucketId.fromParts, write: (_spec, { parts }) => ({ account: parts.account, name: parts.name }) },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["read", "write"],
+          requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+          operations: {
+            legacyOp: { ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read" },
+            explicitAction: { ...OPERATION_DEFAULTS, execution: "action", args: {}, returns: v.null(), requires: "read" },
+            claim: { ...OPERATION_DEFAULTS, execution: "mutation", args: { leaseMs: v.number() }, returns: v.object({ ok: v.boolean() }), requires: "write" },
+            inspect: { ...OPERATION_DEFAULTS, execution: "query", args: {}, returns: v.object({ state: v.string() }), requires: "read" },
+            watch: {
+              ...OPERATION_DEFAULTS,
+              execution: "query",
+              watchable: true,
+              args: { limit: v.number() },
+              returns: v.array(v.string()),
+              requires: "read",
+            },
+            peek: {
+              ...OPERATION_DEFAULTS,
+              execution: "query",
+              watchable: false,
+              args: {},
+              returns: v.null(),
+              requires: "read",
+            },
+          },
+        }),
+      },
+    });
+
+    const ops = workpool.resourceTypes.task.operations;
+    const executions: ReadonlyArray<OperationExecution> = [
+      operationExecutionOf(ops.legacyOp),
+      operationExecutionOf(ops.explicitAction),
+      operationExecutionOf(ops.claim),
+      operationExecutionOf(ops.inspect),
+      operationExecutionOf(ops.watch),
+      operationExecutionOf(ops.peek),
+    ];
+    expect(executions).toEqual(["action", "action", "mutation", "query", "query", "query"]);
+    expect([
+      isWatchableOperation(ops.legacyOp),
+      isWatchableOperation(ops.explicitAction),
+      isWatchableOperation(ops.claim),
+      isWatchableOperation(ops.inspect),
+      isWatchableOperation(ops.watch),
+      isWatchableOperation(ops.peek),
+    ]).toEqual([false, false, false, false, true, false]);
+
+    type Api = ProviderComponentApi<typeof workpool>;
+    type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+    type Common = { connection: string; caller: { holder: string; organization: string }; id: string };
+    type Refused = { status: "refused"; reason: string };
+
+    const _legacyIsAction: Equal<
+      Api["tasks"]["legacyOp"],
+      FunctionReference<"action", "internal", Common, Infer<ReturnType<typeof v.null>> | Refused, ComponentName>
+    > = true;
+    const _explicitIsAction: Equal<
+      Api["tasks"]["explicitAction"],
+      FunctionReference<"action", "internal", Common, Infer<ReturnType<typeof v.null>> | Refused, ComponentName>
+    > = true;
+    const _claimIsMutation: Equal<
+      Api["tasks"]["claim"],
+      FunctionReference<
+        "mutation",
+        "internal",
+        { connection: string; caller: { holder: string; organization: string }; id: string; leaseMs: number },
+        { ok: boolean } | Refused,
+        ComponentName
+      >
+    > = true;
+    const _inspectIsQuery: Equal<Api["tasks"]["inspect"], FunctionReference<"query", "internal", Common, { state: string } | Refused, ComponentName>> = true;
+    const _watchIsQuery: Equal<
+      Api["tasks"]["watch"],
+      FunctionReference<
+        "query",
+        "internal",
+        { connection: string; caller: { holder: string; organization: string }; id: string; limit: number },
+        Array<string> | Refused,
+        ComponentName
+      >
+    > = true;
+
+    expect([_legacyIsAction, _explicitIsAction, _claimIsMutation, _inspectIsQuery, _watchIsQuery]).toEqual([true, true, true, true, true]);
+  });
+
+  test("defineResourceType rejects invalid execution values and watchable on non-query operations at definition time", () => {
+    const isAny = <A>(_v: unknown): _v is A => true;
+    const rawOp = (op: Record<string, unknown>): OperationDefinition<"read"> => {
+      if (isAny<OperationDefinition<"read">>(op)) return op;
+      throw new Error("unreachable");
+    };
+    const defineWith = (op: Record<string, unknown>) =>
+      defineResourceType({
+        module: "tasks",
+        label: "Tasks",
+        description: "Tasks",
+        spec: bucketSpec,
+        resource: v.object({ id: v.string() }),
+        changes: v.object({}),
+        parent: v.object({}),
+        id: bucketId,
+        createdIn: { id: bucketId, readId: bucketId.fromParts, write: (_s, { parts }) => ({ account: parts.account, name: parts.name }) },
+        listedIn: "everything",
+        idAfterChanges: () => "unchanged",
+        permissions: ["read"],
+        requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
+        operations: { bad: rawOp({ ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read", ...op }) },
+      });
+
+    expect(() => defineWith({ watchable: true })).toThrow('sets watchable, which is only allowed when execution is "query" (got "action")');
+    expect(() => defineWith({ watchable: false })).toThrow('sets watchable, which is only allowed when execution is "query" (got "action")');
+    expect(() => defineWith({ execution: "action", watchable: true })).toThrow(
+      'sets watchable, which is only allowed when execution is "query" (got "action")',
+    );
+    expect(() => defineWith({ execution: "mutation", watchable: true })).toThrow(
+      'sets watchable, which is only allowed when execution is "query" (got "mutation")',
+    );
+    expect(() => defineWith({ execution: "mutation", watchable: false })).toThrow(
+      'sets watchable, which is only allowed when execution is "query" (got "mutation")',
+    );
+    expect(() => defineWith({ execution: "query", watchable: "yes" })).toThrow("has non-boolean watchable");
+    expect(() => defineWith({ execution: "http" })).toThrow('has invalid execution "http": expected "action", "mutation", or "query"');
   });
 });

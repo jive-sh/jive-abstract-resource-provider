@@ -27,11 +27,11 @@ The main entry (`src/index.ts`) is pure TypeScript + Convex validators + Effect 
 imports, so Convex components (`jive-connector-<system>`), `jive-abstract-connector`, and browser apps (`@jive-sh/app`)
 can import it directly.
 
-- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `SETUP_DEFAULTS`, `getResourceType`, `setupArgValidators`
+- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `SETUP_DEFAULTS`, `getResourceType`, `operationExecutionOf`, `isWatchableOperation`, `setupArgValidators`
 - **ID formats**: `segmentedId`, `segmentedIdWithExample`, `isSafeId`, `getSegmentedIdMetadata`, `getSegmentedIdExample`, and types `IdFormat`, `IdPart`, `ParsedId`, `SegmentedIdInput`, `SegmentedIdMetadata`
-- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
+- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationExecution`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
 - **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `resourceRef`, `resourceRefOf`, `offer`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
-- **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `SETUP_ACTION`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `IdentifierSchema`, `ArgumentNameSchema`, `ResourceTypeNameSchema`, `isValidArgumentName`, `isValidResourceTypeName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedSetupSchema`, `SerializedResourceArgumentSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `serializeSetup`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
+- **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `SETUP_ACTION`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `OperationExecutionSchema`, `IdentifierSchema`, `ArgumentNameSchema`, `ResourceTypeNameSchema`, `isValidArgumentName`, `isValidResourceTypeName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedSetupSchema`, `SerializedResourceArgumentSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `serializeSetup`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
 
 ```ts
 import { v } from "convex/values";
@@ -83,6 +83,34 @@ export const observability = defineResourceProvider({
 
 export type ObservabilityComponentApi<Name extends ComponentName = ComponentName> = ProviderComponentApi<typeof observability, Name>;
 ```
+
+### Operation execution kinds (`execution` and `watchable`)
+
+By default, a custom operation in `operations` executes as a Convex `action` (matching external-API connectors that unwrap a sealed credential and issue HTTPS requests). Convex-native resource providers such as `workpool` can declare `execution` and `watchable` on an `OperationDefinition` so connectors compile the operation directly as a Convex `mutation` or `query`:
+
+```ts
+operations: {
+  heartbeat: {
+    ...OPERATION_DEFAULTS,
+    execution: "mutation",
+    args: { maxConcurrent: v.number() },
+    returns: v.object({ status: v.literal("ok") }),
+    requires: "execute",
+  },
+  watch: {
+    ...OPERATION_DEFAULTS,
+    execution: "query",
+    watchable: true,
+    args: { limit: v.optional(v.number()) },
+    returns: v.array(v.object({ taskId: v.string() })),
+    requires: "execute",
+  },
+}
+```
+
+- `execution`: `"action" | "mutation" | "query"`. When omitted, defaults to `"action"` so all existing providers remain 100% compatible. `ProviderComponentApi` and `ConnectorComponentApi` derive the matching Convex `FunctionReference` kind (`"action"`, `"mutation"`, or `"query"`) from `execution`.
+- `watchable`: `boolean`. Defaults to `false`. Allowed **only** when `execution` is `"query"` — setting `watchable` on an `"action"`, `"mutation"`, or omitted-`execution` operation is rejected by TypeScript, at definition time in `defineResourceType`, and during contract validation (`validateResourceProvider` / `jive-resource-provider cicd build`).
+- In the published `jive.resourceProvider` manifest, `execution` is emitted only when non-default (`"mutation"` or `"query"`), and `watchable` is emitted only when `true`. Decoded via `ResourceProviderManifestSchema`, both fields are `Option` values (`Option.none()` for defaults).
 
 ### Cross-resource `setup` operations
 
@@ -244,9 +272,10 @@ During `jive-resource-provider cicd build`, the CLI writes a serialized `jive.re
 ```
 
 Consumers such as `@jive-sh/jive`, `jive-abstract-organization`, and `@jive-sh/app` can decode this block directly with
-`ResourceProviderManifestSchema` from published npm metadata without executing package code. Three keys are there only when they
-are set: `idParts` on a type whose id is a `segmentedId`, `setup` on a type declaring a cross-resource `setup` contract, and
-`authorizeAt: "createdIn"` on a `setup` or operation whose `authorizeOn` is `"createdIn"`. Decoded, each is an `Option`.
+`ResourceProviderManifestSchema` from published npm metadata without executing package code. Five keys are there only when they
+are set: `idParts` on a type whose id is a `segmentedId`, `setup` on a type declaring a cross-resource `setup` contract,
+`authorizeAt: "createdIn"` on a `setup` or operation whose `authorizeOn` is `"createdIn"`, `execution` on an operation whose
+execution kind is `"mutation"` or `"query"`, and `watchable: true` on a watchable `"query"` operation. Decoded, each is an `Option`.
 `validateResourceProvider` and `extractResourceProviderManifest` answer the decoded form, which
 `Schema.encodeSync(ResourceProviderManifestSchema)` turns into the published JSON.
 
