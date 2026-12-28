@@ -1,6 +1,14 @@
 import { BunFileSystem } from "@effect/platform-bun";
 import { Effect, FileSystem, Formatter, Schema, pipe } from "effect";
-import { loadPackageJson, makeCicdCommandFactory, packageRootDir, resolveCopyEntries, runLibraryHook, type LibraryHook } from "jive-abstract-library";
+import {
+  loadPackageJson,
+  makeCicdCommandFactory,
+  packageRootDir,
+  resolveCopyEntries,
+  runLibraryHook,
+  withCiStepTiming,
+  type LibraryHook,
+} from "jive-abstract-library";
 import { resolve } from "node:path";
 import type { ResourceProviderManifest } from "../public/resource-provider-manifest";
 import {
@@ -83,13 +91,18 @@ export const cicd = {
       yield* runLibraryHook("build");
 
       const fs = yield* FileSystem.FileSystem;
-      const extracted = yield* pipe(
-        Effect.gen(() => inspectBuild(rootDir)),
-        Effect.onError(() => Effect.ignore(fs.remove(resolve(rootDir, BUILT_BASE_DIR), { recursive: true, force: true }))),
+      yield* withCiStepTiming(
+        "build:provider-manifest",
+        Effect.gen(function* () {
+          const extracted = yield* pipe(
+            Effect.gen(() => inspectBuild(rootDir)),
+            Effect.onError(() => Effect.ignore(fs.remove(resolve(rootDir, BUILT_BASE_DIR), { recursive: true, force: true }))),
+          );
+          yield* writeResourceProviderManifest({ rootDir, manifest: extracted });
+          yield* writePackageSchema(rootDir);
+          yield* Effect.logInfo(`Wrote jive.resourceProvider for ${describe(extracted)} into dist/base/package.json`);
+        }),
       );
-      yield* writeResourceProviderManifest({ rootDir, manifest: extracted });
-      yield* writePackageSchema(rootDir);
-      yield* Effect.logInfo(`Wrote jive.resourceProvider for ${describe(extracted)} into dist/base/package.json`);
     },
   ),
   audit: makeCicdCommand(
@@ -98,7 +111,7 @@ export const cicd = {
     function* () {
       yield* loadManifest();
       yield* runLibraryHook("audit");
-      yield* validateBuiltStep();
+      yield* withCiStepTiming("audit:validate-provider", Effect.gen(validateBuiltStep));
     },
   ),
   "deploy-plan": delegatingHook("deploy-plan", "print whether this environment has a version to publish, as jive-abstract-library decides it"),

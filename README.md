@@ -187,8 +187,8 @@ An extending package's source `package.json` follows `jive-abstract-library`'s m
 Extending packages wire their scripts to `jive-resource-provider`:
 
 - `jive-resource-provider cicd get-config`: validates `package.json` against the resource-provider schema and delegates to `jive-library cicd get-config`.
-- `jive-resource-provider cicd build`: validates `package.json` and `jive.library.copy`, runs `jive-library cicd build`, loads `dist/base/dist/index.js`, runs full contract validation, writes `jive.resourceProvider` into `dist/base/package.json`, and refreshes `package.schema.json`. If validation fails, `dist/base` is removed and the build exits nonzero.
-- `jive-resource-provider cicd audit`: validates `package.json`, runs [jive-abstract-library's audit](#what-the-audit-needs), re-validates the built provider contract, and verifies `dist/base/package.json`'s `jive.resourceProvider` matches the built export.
+- `jive-resource-provider cicd build`: validates `package.json` and `jive.library.copy`, runs `jive-library cicd build`, loads `dist/base/dist/index.js`, runs full contract validation, writes `jive.resourceProvider` into `dist/base/package.json` (recording `build:provider-manifest` when `JIVE_CI_STEP_TIMINGS_FILE` is set), and refreshes `package.schema.json`. If validation fails, `dist/base` is removed and the build exits nonzero.
+- `jive-resource-provider cicd audit`: validates `package.json`, runs [jive-abstract-library's audit](#what-the-audit-needs), re-validates the built provider contract, and verifies `dist/base/package.json`'s `jive.resourceProvider` matches the built export (recording `audit:validate-provider` when `JIVE_CI_STEP_TIMINGS_FILE` is set).
 - `jive-resource-provider cicd deploy-plan`: delegates to `jive-library cicd deploy-plan`.
 - `jive-resource-provider cicd upload-artifacts`: delegates to `jive-library cicd upload-artifacts`.
 - `jive-resource-provider cicd deploy`: verifies `jive.resourceProvider` in `dist/base/package.json` and delegates to `jive-library cicd deploy`.
