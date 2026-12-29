@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Formatter } from "effect";
+import { Formatter, Record, Schema } from "effect";
+import { BuildPlan, CI_TELEMETRY_DISABLED_ENV, currentEnvironment, DeployPlan, UnifiedDeployPlan } from "jive-abstract-library";
 import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,6 +13,7 @@ import samplePackageJson from "../../template/package.json";
  */
 
 const packageRoot = resolve(import.meta.dir, "..", "..", "..");
+const sourceCli = join(packageRoot, "src/entrypoints/jive-resource-provider.ts");
 /** Outside this repository, so that no node_modules above it holds a jive-abstract-library. */
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "resource-provider-cicd-")));
 const INSTALLED_CLI = "node_modules/jive-abstract-resource-provider/dist/jive-resource-provider.js";
@@ -78,7 +80,7 @@ async function run(command: ReadonlyArray<string>, { cli, libraryExitCode, entry
 const readBuilt = () => readFileSync(builtManifest, "utf8");
 
 describe("a hook jive-abstract-library runs", () => {
-  test.each(["get-config", "deploy-plan", "upload-artifacts"])(
+  test.each(["build-plan", "get-config", "deploy-plan", "upload-artifacts"])(
     "%s is that of the library this package depends on, not of one on PATH, with stdout holding only what it prints",
     async (hook) => {
       const { exitCode, stdout } = await run(["cicd", hook], DEFAULTS);
@@ -98,12 +100,15 @@ describe("a hook jive-abstract-library runs", () => {
     expect(stderr).toStartWith("✗ jive-abstract-library is not installed for ");
   });
 
-  test.each(["get-config", "build", "audit"])("%s runs nothing for a package.json that is no resource provider's", async (hook) => {
-    await Bun.write(join(provider, "package.json"), JSON.stringify({ ...samplePackageJson, name: "example-provider" }));
-    const { exitCode, stdout, stderr } = await run(["cicd", hook], DEFAULTS);
-    expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
-    expect(stderr).toContain('resource provider package "example-provider" must be named "jive-resource-provider-<kind>"');
-  });
+  test.each(["build-plan", "get-config", "build", "audit", "deploy-plan"])(
+    "%s runs nothing for a package.json that is no resource provider's",
+    async (hook) => {
+      await Bun.write(join(provider, "package.json"), JSON.stringify({ ...samplePackageJson, name: "example-provider" }));
+      const { exitCode, stdout, stderr } = await run(["cicd", hook], DEFAULTS);
+      expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
+      expect(stderr).toContain('resource provider package "example-provider" must be named "jive-resource-provider-<kind>"');
+    },
+  );
 });
 
 describe("build", () => {
@@ -208,4 +213,124 @@ test("dev writes package.schema.json, and says what it watches", async () => {
     dev.kill();
   }
   expect(await new Response(dev.stderr).text()).toContain(`Watching ${provider} (src, package.json)`);
+});
+
+describe("plan-mode hooks and legacy fallbacks against the real jive-abstract-library", () => {
+  const decodeBuildPlan = Schema.decodeUnknownSync(Schema.fromJsonString(BuildPlan), { onExcessProperty: "error" });
+  const decodeUnifiedDeployPlan = Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" });
+  const decodeLegacyDeployPlan = Schema.decodeUnknownSync(Schema.fromJsonString(DeployPlan), { onExcessProperty: "error" });
+
+  const STRIPPED_ENV = new Set(["JIVE_DEPLOY_ENVIRONMENT", "JIVE_PIPELINE_CONTEXT", "JIVE_BUILD_TARGET"]);
+
+  async function runSourceHook(hook: string, extraEnv: Record<string, string>) {
+    const baseEnv = Record.filter(currentEnvironment(), (_, name) => !STRIPPED_ENV.has(name));
+    const child = Bun.spawn([process.execPath, sourceCli, "cicd", hook], {
+      cwd: provider,
+      env: { ...baseEnv, [CI_TELEMETRY_DISABLED_ENV]: "1", ...extraEnv },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    return { exitCode, stdout, stderr };
+  }
+
+  test.each([
+    {
+      name: "COMMIT",
+      context: JSON.stringify({
+        provider: "Github",
+        repository: { owner: "jive-sh", name: "jive-resource-provider-example-provider" },
+        sourceBranch: "verify/build-plan-aot",
+        sourceCommitSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        event: { type: "COMMIT" },
+      }),
+    },
+    {
+      name: "PULL_REQUEST",
+      context: JSON.stringify({
+        provider: "Github",
+        repository: { owner: "jive-sh", name: "jive-resource-provider-example-provider" },
+        sourceBranch: "feature/test",
+        sourceCommitSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        event: { type: "PULL_REQUEST", id: "42", destinationBranch: "main" },
+      }),
+    },
+  ])("build-plan prints a valid base BuildPlan on $name", async ({ context }) => {
+    const { exitCode, stdout, stderr } = await runSourceHook("build-plan", { JIVE_PIPELINE_CONTEXT: context });
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    const plan = decodeBuildPlan(stdout);
+    expect(plan).toEqual({
+      tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
+      ordering: "parallel",
+      assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
+    });
+  });
+
+  test("deploy-plan prints a valid empty UnifiedDeployPlan on a non-main branch", async () => {
+    const context = JSON.stringify({
+      provider: "Github",
+      repository: { owner: "jive-sh", name: "jive-resource-provider-example-provider" },
+      sourceBranch: "verify/build-plan-aot",
+      sourceCommitSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      event: { type: "COMMIT" },
+    });
+    const { exitCode, stdout, stderr } = await runSourceHook("deploy-plan", { JIVE_PIPELINE_CONTEXT: context });
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    expect(decodeUnifiedDeployPlan(stdout)).toEqual({ tasks: [], ordering: "sequential" });
+  });
+
+  test("deploy-plan prints a valid empty UnifiedDeployPlan on main for a private package", async () => {
+    await Bun.write(builtManifest, JSON.stringify({ ...BUILT, private: true }));
+    const context = JSON.stringify({
+      provider: "Github",
+      repository: { owner: "jive-sh", name: "jive-resource-provider-example-provider" },
+      sourceBranch: "main",
+      sourceCommitSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      event: { type: "COMMIT" },
+    });
+    const { exitCode, stdout, stderr } = await runSourceHook("deploy-plan", { JIVE_PIPELINE_CONTEXT: context });
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    expect(decodeUnifiedDeployPlan(stdout)).toEqual({ tasks: [], ordering: "sequential" });
+  });
+
+  test("deploy-plan falls back to legacy per-environment DeployPlan when JIVE_DEPLOY_ENVIRONMENT is set", async () => {
+    await Bun.write(builtManifest, JSON.stringify({ ...BUILT, private: true }));
+    const context = JSON.stringify({
+      provider: "Github",
+      repository: { owner: "jive-sh", name: "jive-resource-provider-example-provider" },
+      sourceBranch: "main",
+      sourceCommitSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      event: { type: "COMMIT" },
+    });
+    const { exitCode, stdout, stderr } = await runSourceHook("deploy-plan", {
+      JIVE_PIPELINE_CONTEXT: context,
+      JIVE_DEPLOY_ENVIRONMENT: "latest",
+    });
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    expect(decodeLegacyDeployPlan(stdout)).toEqual({ deploy: false });
+  });
+
+  test("get-config transitional fallback validates and prints a legacy manifest's jive config", async () => {
+    const { "jive:cicd:build:plan": _buildPlan, ...otherScripts } = samplePackageJson.scripts;
+    const legacyCicd = {
+      deploy: { verb: "Publish Tag", branches: { main: ["latest"] }, previews: false, sequentially: true },
+      runsOnPullRequests: true,
+      runsOn: "ubuntu-latest",
+      requiredSecrets: ["NPM_TOKEN"],
+    };
+    await Bun.write(
+      join(provider, "package.json"),
+      JSON.stringify({
+        ...samplePackageJson,
+        scripts: { "jive:cicd:get-config": "jive-resource-provider cicd get-config", ...otherScripts },
+        jive: { ...samplePackageJson.jive, cicd: legacyCicd },
+      }),
+    );
+    const { exitCode, stdout, stderr } = await runSourceHook("get-config", {});
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    expect(JSON.parse(stdout)).toEqual({
+      cicd: legacyCicd,
+      library: samplePackageJson.jive.library,
+    });
+  });
 });

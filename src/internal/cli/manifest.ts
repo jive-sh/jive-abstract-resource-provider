@@ -26,6 +26,8 @@ export const ProviderConfigSchema = Schema.Struct({
 });
 export type ProviderConfig = Schema.Schema.Type<typeof ProviderConfigSchema>;
 
+const BUILD_PLAN_SCRIPT = "jive:cicd:build:plan";
+
 const generatedFields = Struct.Record(GENERATED_PACKAGE_JSON_FIELDS, Schema.optionalKey(Schema.Never));
 
 /** What a resource provider's package.json sets as `jive.provider.kind`. */
@@ -43,7 +45,10 @@ const makeResourceProviderSchema = (library: typeof LibrarySchema) =>
   }).check(
     Schema.makeFilter((packageJson) => {
       const expected = expectedKindForPackageName({ packageName: packageJson.name, maybeConfiguredKind: configuredKindOf(packageJson) });
+      const hasBuildPlan = Option.isSome(Option.fromUndefinedOr(packageJson.scripts[BUILD_PLAN_SCRIPT]));
+      const hasCicd = Option.isSome(packageJson.jive.cicd);
       const problems = [
+        ...(hasBuildPlan || hasCicd ? [] : [`jive.cicd is required when scripts does not define "${BUILD_PLAN_SCRIPT}"`]),
         ...(Option.exists(packageJson.peerDependencies, Record.has("convex"))
           ? []
           : [`"convex" must be in peerDependencies: connectors and consumers share one Convex copy`]),

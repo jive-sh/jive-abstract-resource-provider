@@ -18,8 +18,10 @@ jive create resource provider --kind observability
 ```
 
 `jive create resource provider` renders `src/template/` into `packages/jive-resource-provider-<kind>` with the six
-`jive:cicd:*` scripts pointing at `jive-resource-provider`, a starter `defineResourceProvider` definition, and unit
-tests. The new package passes its own audit.
+plan-driven `jive:cicd:*` scripts (`jive:cicd:build:plan`, `jive:cicd:build`, `jive:cicd:audit`,
+`jive:cicd:deploy:plan`, `jive:cicd:upload-artifacts`, `jive:cicd:deploy`) pointing at `jive-resource-provider`, a
+starter `defineResourceProvider` definition, and unit tests. Migrated packages omit `jive.cicd` and
+`jive:cicd:get-config`. The new package passes its own audit.
 
 ## Public TypeScript API
 
@@ -206,14 +208,15 @@ An extending package's source `package.json` follows `jive-abstract-library`'s m
 
 ## The `jive-resource-provider` CLI
 
-Extending packages wire their scripts to `jive-resource-provider`:
+Extending packages wire their plan-driven scripts to `jive-resource-provider` (and omit `jive.cicd` and `jive:cicd:get-config` from `package.json`):
 
-- `jive-resource-provider cicd get-config`: validates `package.json` against the resource-provider schema and delegates to `jive-library cicd get-config`.
+- `jive-resource-provider cicd build-plan`: validates `package.json` against the resource-provider schema and delegates to `jive-library cicd build-plan`, printing a `BuildPlan` JSON on stdout.
 - `jive-resource-provider cicd build`: validates `package.json` and `jive.library.copy`, runs `jive-library cicd build`, loads `dist/base/dist/index.js`, runs full contract validation, writes `jive.resourceProvider` into `dist/base/package.json` (recording `build:provider-manifest` when `JIVE_CI_STEP_TIMINGS_FILE` is set), and refreshes `package.schema.json`. If validation fails, `dist/base` is removed and the build exits nonzero.
 - `jive-resource-provider cicd audit`: validates `package.json`, runs [jive-abstract-library's audit](#what-the-audit-needs), re-validates the built provider contract, and verifies `dist/base/package.json`'s `jive.resourceProvider` matches the built export (recording `audit:validate-provider` when `JIVE_CI_STEP_TIMINGS_FILE` is set).
-- `jive-resource-provider cicd deploy-plan`: delegates to `jive-library cicd deploy-plan`.
+- `jive-resource-provider cicd deploy-plan`: validates `package.json` against the resource-provider schema and delegates to `jive-library cicd deploy-plan` (emitting a `UnifiedDeployPlan` in plan mode, or the legacy per-environment `DeployPlan` when `JIVE_DEPLOY_ENVIRONMENT` is set).
 - `jive-resource-provider cicd upload-artifacts`: delegates to `jive-library cicd upload-artifacts`.
 - `jive-resource-provider cicd deploy`: verifies `jive.resourceProvider` in `dist/base/package.json` and delegates to `jive-library cicd deploy`.
+- `jive-resource-provider cicd get-config`: transitional legacy fallback for unmigrated resource providers using `jive.cicd`; validates `package.json` against the resource-provider schema and delegates to `jive-library cicd get-config`.
 - `jive-resource-provider validate`: validates the source manifest, built provider export, and `dist/base/package.json`'s `jive.resourceProvider` block.
 - `jive-resource-provider dev`: watches the package and keeps `package.schema.json` up to date while editing.
 

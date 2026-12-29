@@ -23,13 +23,15 @@ import {
 import { configuredKindOf, genPackageJsonSchema, ResourceProviderPackageJsonSchema } from "./manifest";
 
 /**
- * The six CI/CD hooks of `jive-abstract-resource-provider`. A resource provider is a library with a contract, so each hook
+ * The CI/CD hooks of `jive-abstract-resource-provider`. A resource provider is a library with a contract, so each hook
  * is jive-abstract-library's: `runLibraryHook` runs the version of that library this package depends on, whichever one the
  * provider itself installs, so every provider is checked by the same rules. This package adds:
- * - `get-config` checks package.json against the resource provider schema first.
+ * - `build-plan` checks package.json against the resource provider schema first, then delegates to `jive-library cicd build-plan`.
+ * - `get-config` remains as a transitional legacy fallback for unmigrated resource providers using `jive.cicd`.
  * - `build` validates the built provider contract, writes `jive.resourceProvider` into `dist/base/package.json`, and
  *   refreshes `package.schema.json`.
  * - `audit` validates the built provider contract again, and that `jive.resourceProvider` is what it says.
+ * - `deploy-plan` checks package.json against the resource provider schema first, then delegates to `jive-library cicd deploy-plan`.
  * - `deploy` refuses a build without `jive.resourceProvider`.
  */
 
@@ -76,12 +78,24 @@ function delegatingHook(hook: LibraryHook, description: string) {
   });
 }
 
-/** The six hooks Jive's reusable pipeline calls, by the names `CICD_API.md` gives them. */
+/** The hooks Jive's reusable pipeline calls, by the names `CICD_API.md` gives them. */
 export const cicd = {
-  "get-config": makeCicdCommand("get-config", "validate package.json as a resource provider, then print the validated jive config as JSON", function* () {
-    yield* loadManifest();
-    yield* runLibraryHook("get-config");
-  }),
+  "build-plan": makeCicdCommand(
+    "build-plan",
+    "validate package.json as a resource provider, then print the CI/CD build plan as jive-abstract-library does",
+    function* () {
+      yield* loadManifest();
+      yield* runLibraryHook("build-plan");
+    },
+  ),
+  "get-config": makeCicdCommand(
+    "get-config",
+    "legacy fallback: validate package.json as a resource provider, then print the validated jive config as jive-abstract-library does",
+    function* () {
+      yield* loadManifest();
+      yield* runLibraryHook("get-config");
+    },
+  ),
   build: makeCicdCommand(
     "build",
     "build the resource provider library, validate its provider contract, and write jive.resourceProvider into dist/base/package.json",
@@ -115,7 +129,14 @@ export const cicd = {
       yield* withCiStepTiming("audit:validate-provider", Effect.gen(validateBuiltStep));
     },
   ),
-  "deploy-plan": delegatingHook("deploy-plan", "print whether this environment has a version to publish, as jive-abstract-library decides it"),
+  "deploy-plan": makeCicdCommand(
+    "deploy-plan",
+    "validate package.json as a resource provider, then print the unified deploy plan (or legacy per-environment deploy decision when JIVE_DEPLOY_ENVIRONMENT is set), as jive-abstract-library decides it",
+    function* () {
+      yield* loadManifest();
+      yield* runLibraryHook("deploy-plan");
+    },
+  ),
   "upload-artifacts": delegatingHook("upload-artifacts", "jive-abstract-library's upload-artifacts"),
   deploy: makeCicdCommand(
     "deploy",
