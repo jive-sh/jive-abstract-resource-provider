@@ -144,6 +144,15 @@ describe("provider DSL", () => {
     for (const name of ["missing", "constructor", "toString", "__proto__"]) expect(getResourceType(objectStore, name)).toEqual(Option.none());
   });
 
+  test("pinnedPermissions is kept as the type declares it, and empty where it declares none", () => {
+    const { setup: _setup, ...bucket } = objectStore.resourceTypes.bucket;
+    const pinning = defineResourceType({ ...bucket, pinnedPermissions: ["write"] });
+    expect(pinning.pinnedPermissions).toEqual(["write"]);
+    expect(Option.isNone(pinning.setup)).toBe(true);
+    expect(objectStore.resourceTypes.bucket.pinnedPermissions).toEqual([]);
+    expect(packageRegistry.resourceTypes.package.pinnedPermissions).toEqual([]);
+  });
+
   test("an operation acts on a resource and names no other id unless it says so", () => {
     expect(objectStore.resourceTypes.bucket.operations.getObject).toMatchObject({ authorizeOn: "resource", idArguments: [], requires: "read" });
   });

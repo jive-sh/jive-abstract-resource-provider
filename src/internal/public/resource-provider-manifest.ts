@@ -570,6 +570,28 @@ const validateRequires = (
   });
 };
 
+const isUnknownList = Schema.is(Schema.Array(Schema.Unknown));
+
+/** A type's pinned permissions, where it names any: a list of its own permissions, each named once. */
+const validatePinnedPermissions = (input: Checked & { readonly maybePinned: Option.Option<unknown>; readonly permissions: ReadonlyArray<string> }): void => {
+  const { label, problems, maybePinned, permissions } = input;
+  if (Option.isNone(maybePinned)) return;
+  const pinned = maybePinned.value;
+  if (!isUnknownList(pinned)) {
+    problems.push(`${label}.pinnedPermissions must be an array of permission names`);
+    return;
+  }
+  const seen = new Set<unknown>();
+  for (const permission of pinned) {
+    if (typeof permission !== "string" || !permissions.includes(permission)) {
+      problems.push(`${label}.pinnedPermissions names ${JSON.stringify(permission)}, which is not in ${label}.permissions (${permissions.join(", ")})`);
+    } else if (seen.has(permission)) {
+      problems.push(`${label}.pinnedPermissions lists "${permission}" more than once`);
+    }
+    seen.add(permission);
+  }
+};
+
 /** The permissions each resource type has, by its name: what an operation's `idArguments` may ask for. */
 type PermissionsByType = ReadonlyMap<string, ReadonlySet<string>>;
 
@@ -946,6 +968,7 @@ const validateResourceType = (
 
   const permissions = validatePermissions({ label, problems, permissions: type.permissions });
   const maybeRequires = validateRequires({ label, problems, requires: type.requires, permissions });
+  validatePinnedPermissions({ label, problems, maybePinned: Record.get(type, "pinnedPermissions"), permissions });
 
   const validateTypeSetup = (): Option.Option<SerializedSetup> => {
     const maybeRawSetupField = Record.get(type, "setup");

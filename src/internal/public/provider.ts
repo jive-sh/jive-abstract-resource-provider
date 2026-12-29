@@ -92,6 +92,14 @@ export interface ResourceTypeDefinition<
   idAfterChanges(parsed: ParsedId<IdParts>, changes: Infer<Changes>): Option.Option<ParsedId<IdParts>> | "unchanged";
   /** The permissions a grant may name. */
   readonly permissions: ReadonlyArray<Permission>;
+  /**
+   * The permissions whose grants an organization pins to the resource's immutable id when it binds one: the connector
+   * then acts under such a grant only on that resource, and not on another that later has its name. Every connector of
+   * the type compares the pin. A grant of any other permission stays on the name, so a call that sends no pin still
+   * works under it. Empty for a type whose grants are never pinned; a type a provider defined before 0.11.0 has no such
+   * field, which pins none either.
+   */
+  readonly pinnedPermissions: ReadonlyArray<Permission>;
   /** Which permission each function needs: the grant the component checks before any call to the system. */
   readonly requires: {
     readonly create: Permission;
@@ -222,9 +230,16 @@ type ResourceTypeInput<
   CreatedInParts extends string,
   ListedInParts extends string,
   Module extends string,
-> = Omit<ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never>, "setup"> & {
+> = Omit<
+  ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never>,
+  "setup" | "pinnedPermissions"
+> & {
   readonly module: Module;
-};
+} & PinnedPermissionsInput<Permission>;
+
+/** A type's pinned permissions as `defineResourceType` takes them: a type that names none pins none. */
+type PinnedPermissionsInput<Permission extends string> =
+  Record<never, never> | Pick<ResourceTypeDefinition<Shape, Shape, Shape, Shape, Permission>, "pinnedPermissions">;
 
 /** Declares one of a provider's resource types, with its functions typed by its spec, parent, changes, ids, and optional `setup`. */
 export function defineResourceType<
@@ -263,7 +278,9 @@ export function defineResourceType<
   readonly module: Module;
 };
 export function defineResourceType(
-  type: Omit<ResourceTypeDefinition, "setup"> | (Omit<ResourceTypeDefinition, "setup"> & { readonly setup: SetupDefinition }),
+  type: Omit<ResourceTypeDefinition, "setup" | "pinnedPermissions"> &
+    PinnedPermissionsInput<string> &
+    (Record<never, never> | { readonly setup: SetupDefinition }),
 ): ResourceTypeDefinition {
   if (Predicate.isObject(type.operations)) {
     for (const [operationName, operation] of Object.entries<unknown>(type.operations)) {
@@ -289,10 +306,11 @@ export function defineResourceType(
       }
     }
   }
+  const pinnedPermissions = "pinnedPermissions" in type ? type.pinnedPermissions : [];
   if ("setup" in type) {
-    return { ...type, setup: Option.some(type.setup) };
+    return { ...type, pinnedPermissions, setup: Option.some(type.setup) };
   }
-  return { ...type, setup: Option.none() };
+  return { ...type, pinnedPermissions, setup: Option.none() };
 }
 
 /** A reference to a specific linked resource instance of any provider, as passed to `setup`. */

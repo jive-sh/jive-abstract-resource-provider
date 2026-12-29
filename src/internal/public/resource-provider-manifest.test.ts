@@ -327,6 +327,18 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
       ],
     },
     {
+      name: "pinned permissions it lacks, listed twice, or that are no list",
+      exported: {
+        ...provider,
+        resourceTypes: { project: { ...project, pinnedPermissions: ["admin", "read", "read"] }, monitor: { ...monitor, pinnedPermissions: "read" } },
+      },
+      problems: [
+        `${P}.pinnedPermissions names "admin", which is not in ${P}.permissions (read)`,
+        `${P}.pinnedPermissions lists "read" more than once`,
+        "resourceTypes.monitor.pinnedPermissions must be an array of permission names",
+      ],
+    },
+    {
       name: "operations that are none",
       exported: withProject({ operations: [] }),
       problems: [`${P}.operations must be a record of OperationDefinition objects`],
@@ -444,6 +456,12 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
   test.each(["create", "get", "list", "update", "remove"])("fails when an operation collides with CRUD action %s", (action) => {
     const colliding = withProject({ operations: { [action]: { ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read" } } });
     expect(extract({ observability: colliding })).toEqual(Result.fail([`${P}.operations.${action} collides with standard CRUD action "${action}"`]));
+  });
+
+  test("a type that pins some of its permissions publishes what one that pins none does", () => {
+    const pinning = { ...provider, resourceTypes: { project, monitor: { ...monitor, pinnedPermissions: ["write", "acknowledge"] } } };
+    expect(extract({ observability: pinning })).toEqual(extract({ observability: provider }));
+    expect(extract({ observability: pinning })).toHaveProperty("_tag", "Success");
   });
 
   test("an id argument may be of a type declared after the one that names it", () => {
