@@ -48,6 +48,7 @@ export const RESERVED_OPERATION_ARGUMENTS = [
 
 const KIND_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const RESOURCE_TYPE_NAME_PATTERN = /^(?:[A-Za-z_$][A-Za-z0-9_$]*|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)$/;
 const SCOPED_PACKAGE_PATTERN = /^@[^/]+\/.+$/;
 const SCOPED_PROVIDER_SUFFIX_PREFIX = "resource-provider-";
 
@@ -104,7 +105,7 @@ const RESERVED_MODULE_NAMES = new Set(["connection"]);
 const UNSAFE_PROPERTY_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
 const resourceTypeNameError = (value: string): Option.Option<string> => {
-  if (!IDENTIFIER_PATTERN.test(value)) return Option.some(`must be a valid property-key identifier matching ${IDENTIFIER_PATTERN.source}`);
+  if (!RESOURCE_TYPE_NAME_PATTERN.test(value)) return Option.some("must be an identifier or a lowercase kebab-case name starting with a letter");
   return UNSAFE_PROPERTY_NAMES.has(value) ? Option.some("cannot be a reserved Object property name") : Option.none();
 };
 
@@ -134,16 +135,16 @@ export const ArgumentNameSchema = Schema.String.check(
 });
 
 export const ResourceTypeNameSchema = Schema.String.check(
-  Schema.isPattern(IDENTIFIER_PATTERN),
+  Schema.isPattern(RESOURCE_TYPE_NAME_PATTERN),
   Schema.makeFilter((value: string) => (UNSAFE_PROPERTY_NAMES.has(value) ? `"${value}" is a reserved Object property name` : true)),
 ).annotate({
   description:
-    'A resource type name matching JavaScript property-key identifier syntax (e.g. "package" or "monitor"); reserved JavaScript keywords are allowed, while Object prototype property names ("__proto__", "constructor", "prototype") are rejected.',
+    'A JavaScript identifier (including keywords) or a lowercase kebab-case name starting with a letter, such as "generative-inference". The names "__proto__", "constructor" and "prototype" are reserved.',
 });
 
 export const SerializedIdArgumentSchema = Schema.Struct({
   argument: Schema.NonEmptyString,
-  resourceType: Schema.NonEmptyString,
+  resourceType: ResourceTypeNameSchema,
   permission: Schema.NonEmptyString,
 });
 export type SerializedIdArgument = typeof SerializedIdArgumentSchema.Type;
@@ -261,7 +262,7 @@ const isNonBlank = (value: unknown): boolean => typeof value === "string" && val
 /** Whether a built provider really holds a list where its type says so. `Array.isArray` itself would make its items `any`. */
 const isList = (value: unknown): boolean => Array.isArray(value);
 
-/** Checks whether a value is a valid resource type key (property-key identifier, excluding Object prototype keys). */
+/** Checks a resource type key, including keys used in setup and operation references. */
 export const isValidResourceTypeName = (value: unknown): value is string => typeof value === "string" && Option.isNone(resourceTypeNameError(value));
 
 /** Checks whether a value is a valid argument name (non-reserved JS identifier, excluding Object prototype keys). */

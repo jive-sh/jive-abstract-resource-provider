@@ -14,7 +14,9 @@ import {
   OperationExecutionSchema,
   ResourceProviderManifestSchema,
   ResourceTypeNameSchema,
+  SerializedIdArgumentSchema,
   SerializedOperationSchema,
+  SerializedResourceArgumentSchema,
   SerializedSetupSchema,
   serializeSetup,
   validateResourceProvider,
@@ -563,6 +565,32 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     });
   });
 
+  test("publishes the exact hyphenated resource key in declarations, setup and operation references", () => {
+    const resourceType = "generative-inference";
+    const resourceArguments = [{ argument: "model", provider: "agentic", resourceType, optional: false }];
+    const idArguments = [{ argument: "model", resourceType, permission: "read" }];
+    const agentic = defineResourceProvider({
+      kind: "agentic",
+      resourceTypes: {
+        "generative-inference": { ...project, module: "inference" },
+        monitor: {
+          ...monitor,
+          setup: Option.some({ ...SETUP_DEFAULTS, requires: "write", resourceArguments, returns: v.null() }),
+          operations: {
+            inspect: { ...OPERATION_DEFAULTS, requires: "read", args: { model: v.string() }, idArguments, returns: v.null() },
+          },
+        },
+      },
+    });
+    const manifest = Result.getOrThrow(extract({ agentic }, "agentic"));
+    const json = published(manifest);
+    expect(json.resourceTypes).toMatchObject([
+      { name: "generative-inference", module: "inference" },
+      { name: "monitor", setup: { resourceArguments }, operations: [{ name: "inspect", idArguments }] },
+    ]);
+    expect(Schema.decodeUnknownSync(Schema.fromJsonString(ResourceProviderManifestSchema))(JSON.stringify(json))).toEqual(manifest);
+  });
+
   test.each([
     { name: "package", valid: true },
     { name: "class", valid: true },
@@ -570,7 +598,16 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     { name: "import", valid: true },
     { name: "monitor_1", valid: true },
     { name: "$item", valid: true },
-    { name: "my-package", valid: false },
+    { name: "my-package", valid: true },
+    { name: "model-2-small", valid: true },
+    { name: "Model-name", valid: false },
+    { name: "model-Name", valid: false },
+    { name: "model_1-name", valid: false },
+    { name: "1-model", valid: false },
+    { name: "-model", valid: false },
+    { name: "model-", valid: false },
+    { name: "model--name", valid: false },
+    { name: "model.name", valid: false },
     { name: "my package", valid: false },
     { name: "1package", valid: false },
     { name: "", valid: false },
@@ -580,6 +617,11 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
   ])("ResourceTypeNameSchema & isValidResourceTypeName handle $name -> $valid", ({ name, valid }) => {
     expect(isValidResourceTypeName(name)).toBe(valid);
     expect(Result.isSuccess(Schema.decodeUnknownResult(ResourceTypeNameSchema)(name))).toBe(valid);
+    const reference = { argument: "source", resourceType: name };
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedIdArgumentSchema)({ ...reference, permission: "read" }))).toBe(valid);
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedResourceArgumentSchema)({ ...reference, provider: "observability", optional: false }))).toBe(
+      valid,
+    );
     expect(Result.isSuccess(extract({ observability: { ...provider, resourceTypes: Object.fromEntries([[name, project]]) } }))).toBe(valid);
   });
 
@@ -1060,7 +1102,7 @@ describe("cross-resource setup contracts", () => {
     }
 
     // Malformed resourceType references (including prototype keys)
-    for (const badType of ["", "my-repo", "1repo", "a/b", "__proto__", "constructor", "prototype"]) {
+    for (const badType of ["", "my--repo", "1repo", "a/b", "__proto__", "constructor", "prototype"]) {
       const res = validate(
         Option.some({
           ...SETUP_DEFAULTS,
