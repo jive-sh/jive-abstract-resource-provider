@@ -10,6 +10,7 @@ import {
   type LibraryHook,
 } from "jive-abstract-library";
 import { resolve } from "node:path";
+import { name as PACKAGE_NAME } from "../../../package.json";
 import type { ResourceProviderManifest } from "../public/resource-provider-manifest";
 import {
   BUILT_BASE_DIR,
@@ -34,7 +35,7 @@ import { configuredKindOf, genPackageJsonSchema, ResourceProviderPackageJsonSche
 
 const PACKAGE_SCHEMA_FILE = "package.schema.json";
 
-const { makeCicdCommand } = makeCicdCommandFactory(BunFileSystem.layer);
+const { makeCicdCommand } = makeCicdCommandFactory(BunFileSystem.layer, { abstraction: PACKAGE_NAME });
 
 function* loadManifest() {
   return yield* loadPackageJson(ResourceProviderPackageJsonSchema);

@@ -2,7 +2,7 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Effect, Option, Record, pipe } from "effect";
 import { encodeTemplate, renderTemplate, type TemplateFile } from "jive-abstract-abstraction";
-import { currentEnvironment } from "jive-abstract-library";
+import { CI_STEP_TIMINGS_ENV, CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, currentEnvironment } from "jive-abstract-library";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,8 +23,21 @@ const provider = join(scratch, packageName);
 // Each audit type-checks, tests and lints, which takes up to a minute on a busy machine.
 setDefaultTimeout(300_000);
 
+const ISOLATED_CI_ENV_VARS = new Set([
+  "CI",
+  "GITHUB_ACTIONS",
+  "GITHUB_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  CI_STEP_TIMINGS_ENV,
+  CI_TELEMETRY_ACTIVE_ENV,
+]);
+
 /** In a pipeline, an audit would look up this repository's runs to choose the tests of the package it is in. */
-const env = Record.remove(currentEnvironment(), "GITHUB_ACTIONS");
+const env = {
+  ...Record.filter(currentEnvironment(), (_, name) => !ISOLATED_CI_ENV_VARS.has(name)),
+  [CI_TELEMETRY_DISABLED_ENV]: "1",
+};
 
 async function run(command: ReadonlyArray<string>) {
   const child = Bun.spawn([...command], { cwd: provider, env, stdout: "pipe", stderr: "pipe" });
