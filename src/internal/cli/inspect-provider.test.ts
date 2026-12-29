@@ -369,4 +369,118 @@ export const packageRegistry = defineResourceProvider({
     expect(published).toEqual(manifest);
     await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
   });
+
+  test("round-trips a built provider declaring typed resource events and preserves payload schemas in dist/base/package.json", async () => {
+    const publicIndexUrl = pathToFileURL(resolve(import.meta.dir, "../../index.ts")).href;
+    const dir = writeFixture(
+      "git-host-events",
+      `import { v } from "convex/values";
+import { defineResourceProvider, defineResourceType, segmentedId } from ${JSON.stringify(publicIndexUrl)};
+
+const repoId = segmentedId({
+  parts: [
+    { name: "owner", allowed: /^[a-z0-9-]+$/ },
+    { name: "name", allowed: /^[a-z0-9._-]+$/ },
+  ],
+  ignoresCase: true,
+  reach: "owner",
+});
+
+const repoSpec = v.object({ owner: v.string(), name: v.string() });
+const repoResource = v.object({ id: v.string(), owner: v.string(), name: v.string() });
+
+export const gitHost = defineResourceProvider({
+  kind: "git-host",
+  resourceTypes: {
+    repository: defineResourceType({
+      module: "repositories",
+      label: "Repositories",
+      description: "Git repositories",
+      spec: repoSpec,
+      resource: repoResource,
+      changes: v.object({}),
+      parent: v.object({}),
+      id: repoId,
+      createdIn: { id: repoId, readId: repoId.fromParts, write: (_s, { parts }) => ({ owner: parts.owner, name: parts.name }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
+      permissions: ["read", "write"],
+      requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+      operations: {},
+      events: {
+        "pull_request.opened": {
+          description: "A pull request was opened",
+          payload: v.object({ number: v.number(), title: v.string(), draft: v.optional(v.boolean()) }),
+        },
+        "pull_request.synchronize": {
+          description: "New commits were pushed to a pull request",
+          payload: v.object({ number: v.number(), headSha: v.string() }),
+        },
+      },
+    }),
+    organization: defineResourceType({
+      module: "organizations",
+      label: "Organizations",
+      description: "Git organizations",
+      spec: v.object({ owner: v.string() }),
+      resource: v.object({ id: v.string(), owner: v.string() }),
+      changes: v.object({}),
+      parent: v.object({}),
+      id: segmentedId({ parts: [{ name: "owner", allowed: /^[a-z0-9-]+$/ }], ignoresCase: true, reach: "owner" }),
+      createdIn: {
+        id: segmentedId({ parts: [{ name: "owner", allowed: /^[a-z0-9-]+$/ }], ignoresCase: true, reach: "owner" }),
+        readId: ({ owner }) => Option.some({ id: owner.toLowerCase(), reach: owner.toLowerCase(), parts: { owner } }),
+        write: (_s, { parts }) => ({ owner: parts.owner }),
+      },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
+      permissions: ["read"],
+      requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
+      operations: {},
+    }),
+  },
+});
+`.replace('import { v } from "convex/values";', 'import { v } from "convex/values";\nimport { Option } from "effect";'),
+      "jive-resource-provider-git-host",
+    );
+
+    const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-git-host", maybeConfiguredKind: Option.none() }));
+    expect(manifest.kind).toBe("git-host");
+    const repoType = Option.getOrThrow(Option.fromUndefinedOr(manifest.resourceTypes[0]));
+    const orgType = Option.getOrThrow(Option.fromUndefinedOr(manifest.resourceTypes[1]));
+    expect(Option.getOrThrow(repoType.events)).toEqual([
+      {
+        name: "pull_request.opened",
+        description: "A pull request was opened",
+        payload: {
+          type: "object",
+          value: {
+            number: { fieldType: { type: "number" }, optional: false },
+            title: { fieldType: { type: "string" }, optional: false },
+            draft: { fieldType: { type: "boolean" }, optional: true },
+          },
+        },
+      },
+      {
+        name: "pull_request.synchronize",
+        description: "New commits were pushed to a pull request",
+        payload: {
+          type: "object",
+          value: {
+            number: { fieldType: { type: "number" }, optional: false },
+            headSha: { fieldType: { type: "string" }, optional: false },
+          },
+        },
+      },
+    ]);
+    expect(orgType.events).toEqual(Option.none());
+
+    await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
+    const rawBuiltManifest = await Bun.file(join(dir, BUILT_MANIFEST_PATH)).text();
+    expect(rawBuiltManifest).toContain('"pull_request.opened"');
+    expect(rawBuiltManifest).toContain('"pull_request.synchronize"');
+    const published = await runFs(readPublishedResourceProviderManifest(dir));
+    expect(published).toEqual(manifest);
+    await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
+  });
 });

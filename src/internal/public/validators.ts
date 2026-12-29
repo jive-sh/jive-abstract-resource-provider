@@ -153,6 +153,33 @@ export const ensuredOf = <Resource extends Shape>(resource: Resource) =>
 export const listedOf = <Resource extends Shape>(resource: Resource) => v.object({ status: v.literal("listed"), resources: v.array(resource) });
 
 /**
+ * A resource event emitted by a connector for an instance of a provider's resource type (e.g. a GitHub webhook mapped
+ * to `git-host.repository`'s `"pull_request.opened"` event).
+ */
+export const resourceEventValidator = v.object({
+  provider: v.string(),
+  resourceType: v.string(),
+  instance: v.string(),
+  eventType: v.string(),
+  eventId: v.string(),
+  occurredAt: v.number(),
+  payload: v.record(v.string(), v.any()),
+});
+
+/**
+ * A serialized resource event schema (`{ name, description, payload }`), for `connection.schema` and manifest wire
+ * contracts where `payload` holds a `ValidatorJSON` object.
+ */
+export const eventSchemaValidator = v.object({
+  name: v.string(),
+  description: v.string(),
+  payload: v.any(),
+});
+
+/** Alias of {@link eventSchemaValidator} following the camelCase wire-validator convention. */
+export const serializedEvent = eventSchemaValidator;
+
+/**
  * What the functions of a connector's `connection` module take and answer beside the shapes above. `ConnectionApi` reads its
  * types from these, since what crosses Convex holds null and missing fields where the code on either side holds an `Option`.
  */

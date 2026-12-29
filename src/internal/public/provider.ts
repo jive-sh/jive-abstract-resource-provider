@@ -39,6 +39,37 @@ import {
 /** A value the type's functions take or answer, as a Convex object validator. */
 export type Shape = Extract<GenericValidator, { readonly kind: "object" }>;
 
+/** Pattern for non-empty dot-separated resource event names (e.g. `"pull_request.opened"`, `"comment"`). */
+export const EVENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$/;
+
+const UNSAFE_EVENT_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Checks whether a value is a valid resource event name (non-empty dot/underscore/hyphen/alphanumeric identifier). */
+export const isValidEventName = (value: unknown): value is string =>
+  typeof value === "string" && EVENT_NAME_PATTERN.test(value) && !UNSAFE_EVENT_NAMES.has(value);
+
+/** A typed event a connector may emit for an instance of a resource type. */
+export interface EventDefinition<Payload extends Shape = Shape> {
+  /** One-line description of when the event is emitted (e.g. "A pull request was opened"). */
+  readonly description: string;
+  /** Convex object validator describing the event's payload fields. */
+  readonly payload: Payload;
+}
+
+/** Empty events map for a resource type that declares no events. */
+type NoEvents = Readonly<Record<never, EventDefinition>>;
+
+/** A resource event emitted by a connector for an instance of a provider's resource type. */
+export interface ResourceEvent<Payload extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+  readonly provider: string;
+  readonly resourceType: string;
+  readonly instance: string;
+  readonly eventType: string;
+  readonly eventId: string;
+  readonly occurredAt: number;
+  readonly payload: Payload;
+}
+
 export interface ResourceTypeDefinition<
   Spec extends Shape = Shape,
   Resource extends Shape = Shape,
@@ -51,6 +82,7 @@ export interface ResourceTypeDefinition<
   CreatedInParts extends string = string,
   ListedInParts extends string = string,
   Setup extends SetupDefinition<Permission> = SetupDefinition<Permission>,
+  Events extends Readonly<Record<string, EventDefinition>> = Readonly<Record<string, EventDefinition>>,
 > {
   /** The component's module for the type, plural: "repositories". A module is a file, so it is a JavaScript identifier. */
   readonly module: string;
@@ -115,6 +147,8 @@ export interface ResourceTypeDefinition<
   readonly setup: Option.Option<Setup>;
   /** The type's own functions, beyond the five every type has (and optional `setup`). */
   readonly operations: Operations;
+  /** Typed events a connector may emit for instances of this resource type (empty when the type emits none). */
+  readonly events: Events;
 }
 
 /**
@@ -231,8 +265,8 @@ type ResourceTypeInput<
   ListedInParts extends string,
   Module extends string,
 > = Omit<
-  ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never>,
-  "setup" | "pinnedPermissions"
+  ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, NoEvents>,
+  "setup" | "pinnedPermissions" | "events"
 > & {
   readonly module: Module;
 } & PinnedPermissionsInput<Permission>;
@@ -241,7 +275,28 @@ type ResourceTypeInput<
 type PinnedPermissionsInput<Permission extends string> =
   Record<never, never> | Pick<ResourceTypeDefinition<Shape, Shape, Shape, Shape, Permission>, "pinnedPermissions">;
 
-/** Declares one of a provider's resource types, with its functions typed by its spec, parent, changes, ids, and optional `setup`. */
+/** Declares one of a provider's resource types, with its functions typed by its spec, parent, changes, ids, optional `setup`, and optional `events`. */
+export function defineResourceType<
+  Spec extends Shape,
+  Resource extends Shape,
+  Changes extends Shape,
+  Parent extends Shape,
+  const Permission extends string,
+  const Operations extends Readonly<Record<string, OperationDefinition<Permission>>>,
+  IdParts extends string,
+  CreatedInParts extends string,
+  ListedInParts extends string,
+  const Module extends string,
+  const Setup extends SetupDefinition<Permission>,
+  const Events extends Readonly<Record<string, EventDefinition>>,
+>(
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
+    readonly setup: Setup;
+    readonly events: Events;
+  },
+): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup, Events> & {
+  readonly module: Module;
+};
 export function defineResourceType<
   Spec extends Shape,
   Resource extends Shape,
@@ -258,7 +313,26 @@ export function defineResourceType<
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
     readonly setup: Setup;
   },
-): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup> & {
+): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup, NoEvents> & {
+  readonly module: Module;
+};
+export function defineResourceType<
+  Spec extends Shape,
+  Resource extends Shape,
+  Changes extends Shape,
+  Parent extends Shape,
+  const Permission extends string,
+  const Operations extends Readonly<Record<string, OperationDefinition<Permission>>>,
+  IdParts extends string,
+  CreatedInParts extends string,
+  ListedInParts extends string,
+  const Module extends string,
+  const Events extends Readonly<Record<string, EventDefinition>>,
+>(
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
+    readonly events: Events;
+  },
+): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, Events> & {
   readonly module: Module;
 };
 export function defineResourceType<
@@ -274,13 +348,14 @@ export function defineResourceType<
   const Module extends string,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module>,
-): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never> & {
+): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, NoEvents> & {
   readonly module: Module;
 };
 export function defineResourceType(
-  type: Omit<ResourceTypeDefinition, "setup" | "pinnedPermissions"> &
+  type: Omit<ResourceTypeDefinition, "setup" | "pinnedPermissions" | "events"> &
     PinnedPermissionsInput<string> &
-    (Record<never, never> | { readonly setup: SetupDefinition }),
+    (Record<never, never> | { readonly setup: SetupDefinition }) &
+    (Record<never, never> | { readonly events: Readonly<Record<string, EventDefinition>> }),
 ): ResourceTypeDefinition {
   if (Predicate.isObject(type.operations)) {
     for (const [operationName, operation] of Object.entries<unknown>(type.operations)) {
@@ -306,12 +381,39 @@ export function defineResourceType(
       }
     }
   }
+  let events: Readonly<Record<string, EventDefinition>> = {};
+  if ("events" in type) {
+    if (!Predicate.isObject(type.events) || Array.isArray(type.events)) {
+      throw new Error(`events of "${type.module}" must be a record of EventDefinition objects`);
+    }
+    for (const [eventName, event] of Object.entries<unknown>(type.events)) {
+      if (!isValidEventName(eventName)) {
+        throw new Error(
+          `event ${JSON.stringify(eventName)} of "${type.module}" has invalid name: must be non-empty dot-separated alphanumeric/underscore/hyphen segments without whitespace`,
+        );
+      }
+      if (!Predicate.isObject(event)) {
+        throw new Error(`event "${eventName}" of "${type.module}" must be an EventDefinition object`);
+      }
+    }
+    events = type.events;
+  }
   const pinnedPermissions = "pinnedPermissions" in type ? type.pinnedPermissions : [];
   if ("setup" in type) {
-    return { ...type, pinnedPermissions, setup: Option.some(type.setup) };
+    return { ...type, pinnedPermissions, events, setup: Option.some(type.setup) };
   }
-  return { ...type, pinnedPermissions, setup: Option.none() };
+  return { ...type, pinnedPermissions, events, setup: Option.none() };
 }
+
+/** The event names declared on a {@link ResourceTypeDefinition}, or `never` when it declares none. */
+export type EventNamesOf<Type extends ResourceTypeDefinition> = Extract<keyof Type["events"], string>;
+
+/** The inferred payload value type for one event declared on a {@link ResourceTypeDefinition}. */
+export type EventPayloadOf<Type extends ResourceTypeDefinition, EventName extends EventNamesOf<Type>> = EventName extends keyof Type["events"]
+  ? Type["events"][EventName] extends EventDefinition<infer Payload>
+    ? Infer<Payload>
+    : never
+  : never;
 
 /** A reference to a specific linked resource instance of any provider, as passed to `setup`. */
 export type ResourceRef = Infer<typeof resourceRef>;

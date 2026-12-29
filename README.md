@@ -29,11 +29,11 @@ The main entry (`src/index.ts`) is pure TypeScript + Convex validators + Effect 
 imports, so Convex components (`jive-connector-<system>`), `jive-abstract-connector`, and browser apps (`@jive-sh/app`)
 can import it directly.
 
-- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `SETUP_DEFAULTS`, `getResourceType`, `operationExecutionOf`, `isWatchableOperation`, `setupArgValidators`
+- **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `SETUP_DEFAULTS`, `getResourceType`, `isValidEventName`, `operationExecutionOf`, `isWatchableOperation`, `setupArgValidators`
 - **ID formats**: `segmentedId`, `segmentedIdWithExample`, `isSafeId`, `getSegmentedIdMetadata`, `getSegmentedIdExample`, and types `IdFormat`, `IdPart`, `ParsedId`, `SegmentedIdInput`, `SegmentedIdMetadata`
-- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationExecution`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
-- **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `resourceRef`, `resourceRefOf`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
-- **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `SETUP_ACTION`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `OperationExecutionSchema`, `IdentifierSchema`, `ArgumentNameSchema`, `ResourceTypeNameSchema`, `isValidArgumentName`, `isValidResourceTypeName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedSetupSchema`, `SerializedResourceArgumentSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `serializeSetup`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
+- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `EventDefinition`, `EventNamesOf`, `EventPayloadOf`, `ResourceEvent`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationExecution`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
+- **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `resourceRef`, `resourceRefOf`, `resourceEventValidator`, `eventSchemaValidator`, `serializedEvent`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
+- **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `SETUP_ACTION`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `OperationExecutionSchema`, `IdentifierSchema`, `ArgumentNameSchema`, `ResourceTypeNameSchema`, `EventNameSchema`, `isValidArgumentName`, `isValidResourceTypeName`, `isValidEventName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedSetupSchema`, `SerializedResourceArgumentSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedEventSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `serializeSetup`, `serializeEvent`, `serializeEvents`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
 
 ```ts
 import { v } from "convex/values";
@@ -135,6 +135,38 @@ repository: defineResourceType({
 - `pinnedPermissions` names only the type's own `permissions`, each once; the build refuses any other list. A type that leaves
   it out pins none, and `defineResourceType` gives it `[]`.
 - It isn't part of the published `jive.resourceProvider` manifest.
+
+### Typed resource events (`events`)
+
+A resource type may declare typed `events` (0.14.0) that connectors can emit for instances of that resource type (for
+example, `git-host.repository` declaring `"pull_request.opened"` and `"pull_request.synchronize"`). Event names are
+non-empty dot-separated alphanumeric/underscore/hyphen segments (no whitespace or Object prototype keys), and each
+event declares a non-empty `description` and a Convex `v.object(...)` `payload` validator:
+
+```ts
+repository: defineResourceType({
+  // ...standard fields...
+  operations: {},
+  events: {
+    "pull_request.opened": {
+      description: "A pull request was opened",
+      payload: v.object({ number: v.number(), title: v.string(), headSha: v.string() }),
+    },
+    "pull_request.synchronize": {
+      description: "New commits were pushed to a pull request",
+      payload: v.object({ number: v.number(), beforeSha: v.string(), afterSha: v.string() }),
+    },
+  },
+}),
+```
+
+- `events` is optional on `defineResourceType`: omitting it defaults `events` to `{}` (preserving 100% backward
+  compatibility), gives `EventNamesOf<Type>` the type `never`, and omits `"events"` from the published
+  `jive.resourceProvider` JSON.
+- `EventNamesOf<Type>` and `EventPayloadOf<Type, EventName>` extract event name unions and inferred payload types.
+- `ResourceEvent` and `resourceEventValidator` define the canonical emitted event envelope (`provider`, `resourceType`,
+  `instance`, `eventType`, `eventId`, `occurredAt`, `payload`); `eventSchemaValidator` (`serializedEvent`) and
+  `serializeEvent` / `serializeEvents` support `connection.schema` and manifest serialization.
 
 ### Cross-resource `setup` operations
 
@@ -297,10 +329,11 @@ During `jive-resource-provider cicd build`, the CLI writes a serialized `jive.re
 ```
 
 Consumers such as `@jive-sh/jive`, `jive-abstract-organization`, and `@jive-sh/app` can decode this block directly with
-`ResourceProviderManifestSchema` from published npm metadata without executing package code. Five keys are there only when they
+`ResourceProviderManifestSchema` from published npm metadata without executing package code. Six keys are there only when they
 are set: `idParts` on a type whose id is a `segmentedId`, `setup` on a type declaring a cross-resource `setup` contract,
-`authorizeAt: "createdIn"` on a `setup` or operation whose `authorizeOn` is `"createdIn"`, `execution` on an operation whose
-execution kind is `"mutation"` or `"query"`, and `watchable: true` on a watchable `"query"` operation. Decoded, each is an `Option`.
+`events` on a type declaring one or more resource events, `authorizeAt: "createdIn"` on a `setup` or operation whose
+`authorizeOn` is `"createdIn"`, `execution` on an operation whose execution kind is `"mutation"` or `"query"`, and
+`watchable: true` on a watchable `"query"` operation. Decoded, each is an `Option`.
 `validateResourceProvider` and `extractResourceProviderManifest` answer the decoded form, which
 `Schema.encodeSync(ResourceProviderManifestSchema)` turns into the published JSON.
 

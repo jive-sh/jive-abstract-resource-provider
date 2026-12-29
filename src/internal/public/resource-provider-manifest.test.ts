@@ -7,17 +7,23 @@ import { segmentedId, segmentedIdWithExample, type IdFormat } from "./ids";
 import { defineResourceProvider, defineResourceType, OPERATION_DEFAULTS, SETUP_DEFAULTS } from "./provider";
 import {
   ArgumentNameSchema,
+  EventNameSchema,
   expectedKindForPackageName,
   extractResourceProviderManifest,
   isValidArgumentName,
+  isValidEventName,
   isValidResourceTypeName,
   OperationExecutionSchema,
   ResourceProviderManifestSchema,
   ResourceTypeNameSchema,
+  SerializedEventSchema,
   SerializedIdArgumentSchema,
   SerializedOperationSchema,
   SerializedResourceArgumentSchema,
+  SerializedResourceTypeSchema,
   SerializedSetupSchema,
+  serializeEvent,
+  serializeEvents,
   serializeSetup,
   validateResourceProvider,
 } from "./resource-provider-manifest";
@@ -1367,5 +1373,280 @@ describe("cross-resource setup contracts", () => {
     expect(Result.isFailure(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, execution: "action", watchable: true }))).toBe(true);
     expect(Result.isFailure(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, execution: "mutation", watchable: true }))).toBe(true);
     expect(Result.isFailure(Schema.decodeUnknownResult(SerializedOperationSchema)({ ...baseOp, execution: "mutation", watchable: false }))).toBe(true);
+  });
+});
+
+describe("typed resource event declarations", () => {
+  const repoId = segmentedId({
+    parts: [
+      { name: "owner", allowed: /^[a-z0-9-]+$/ },
+      { name: "name", allowed: /^[a-z0-9._-]+$/ },
+    ],
+    ignoresCase: true,
+    reach: "owner",
+  });
+
+  const repoSpec = v.object({ owner: v.string(), name: v.string() });
+  const repoResource = v.object({ id: v.string(), ...repoSpec.fields });
+
+  const baseRepoType = defineResourceType({
+    module: "repositories",
+    label: "Repositories",
+    description: "Git repositories",
+    spec: repoSpec,
+    resource: repoResource,
+    changes: v.object({}),
+    parent: v.object({}),
+    id: repoId,
+    createdIn: { id: repoId, readId: repoId.fromParts, write: (_s, { parts }) => ({ owner: parts.owner, name: parts.name }) },
+    listedIn: "everything",
+    idAfterChanges: () => "unchanged",
+    permissions: ["read", "write"],
+    requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+    operations: {},
+  });
+
+  const withRepo = (change: Readonly<Record<string, unknown>>) => ({
+    kind: "git-host",
+    resourceTypes: { repository: { ...baseRepoType, ...change } },
+  });
+
+  test("serializes and round-trips declared resource events alongside operations in manifests", () => {
+    const events = {
+      "pull_request.opened": {
+        description: "A pull request was opened",
+        payload: v.object({
+          number: v.number(),
+          title: v.string(),
+          headSha: v.string(),
+          draft: v.optional(v.boolean()),
+        }),
+      },
+      "pull_request.synchronize": {
+        description: "New commits were pushed to a pull request",
+        payload: v.object({
+          number: v.number(),
+          beforeSha: v.string(),
+          afterSha: v.string(),
+        }),
+      },
+    };
+
+    const gitHost = defineResourceProvider({
+      kind: "git-host",
+      resourceTypes: {
+        repository: defineResourceType({
+          module: "repositories",
+          label: "Repositories",
+          description: "Git repositories",
+          spec: repoSpec,
+          resource: repoResource,
+          changes: v.object({}),
+          parent: v.object({}),
+          id: repoId,
+          createdIn: { id: repoId, readId: repoId.fromParts, write: (_s, { parts }) => ({ owner: parts.owner, name: parts.name }) },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["read", "write"],
+          requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+          operations: {},
+          events,
+        }),
+      },
+    });
+
+    const manifest = Result.getOrThrow(extract({ gitHost }, "git-host"));
+    const repoType = Option.getOrThrow(Arr.head(manifest.resourceTypes));
+    const serializedEvents = Option.getOrThrow(repoType.events);
+    expect(serializedEvents).toEqual([
+      {
+        name: "pull_request.opened",
+        description: "A pull request was opened",
+        payload: {
+          type: "object",
+          value: {
+            number: { fieldType: { type: "number" }, optional: false },
+            title: { fieldType: { type: "string" }, optional: false },
+            headSha: { fieldType: { type: "string" }, optional: false },
+            draft: { fieldType: { type: "boolean" }, optional: true },
+          },
+        },
+      },
+      {
+        name: "pull_request.synchronize",
+        description: "New commits were pushed to a pull request",
+        payload: {
+          type: "object",
+          value: {
+            number: { fieldType: { type: "number" }, optional: false },
+            beforeSha: { fieldType: { type: "string" }, optional: false },
+            afterSha: { fieldType: { type: "string" }, optional: false },
+          },
+        },
+      },
+    ]);
+
+    const json = published(manifest);
+    const jsonText = JSON.stringify(json);
+    expect(jsonText).toContain('"events":[{"name":"pull_request.opened"');
+    expect(Schema.decodeUnknownSync(Schema.fromJsonString(ResourceProviderManifestSchema), { onExcessProperty: "error" })(jsonText)).toEqual(manifest);
+
+    // JSON Schema generation succeeds cleanly with events present.
+    expect(Schema.toJsonSchemaDocument(ResourceProviderManifestSchema).schema).toBeDefined();
+
+    // Direct serializeEvent & serializeEvents helpers produce identical output.
+    expect(serializeEvent("pull_request.opened", events["pull_request.opened"])).toEqual(Result.succeed(Option.getOrThrow(Arr.head(serializedEvents))));
+    expect(serializeEvents(events)).toEqual(Result.succeed(serializedEvents));
+  });
+
+  test("omits events in published JSON when empty or omitted and decodes legacy manifests without events", () => {
+    const providerWithoutEvents = defineResourceProvider({ kind: "git-host", resourceTypes: { repository: baseRepoType } });
+    const manifest = Result.getOrThrow(extract({ gitHost: providerWithoutEvents }, "git-host"));
+    const repoType = Option.getOrThrow(Arr.head(manifest.resourceTypes));
+    expect(repoType.events).toEqual(Option.none());
+
+    const json = published(manifest);
+    expect(json.resourceTypes.map((type) => "events" in type)).toEqual([false]);
+    expect(isDecodable(json)).toBe(true);
+
+    // Legacy provider object lacking the `events` property altogether (pre-0.14.0) validates identically.
+    const { events: _omitted, ...legacyRepoType } = baseRepoType;
+    expect(extract({ gitHost: { kind: "git-host", resourceTypes: { repository: legacyRepoType } } }, "git-host")).toEqual(Result.succeed(manifest));
+  });
+
+  test("rejects invalid event definitions in validateResourceProvider and serializeEvent", () => {
+    const validate = (events: unknown) => extract({ gitHost: withRepo({ events }) }, "git-host");
+    const validEvent = { description: "Opened", payload: v.object({ number: v.number() }) };
+
+    expect(validate([])).toEqual(Result.fail(["resourceTypes.repository.events must be a record of EventDefinition objects"]));
+    expect(validate({ "pull_request.opened": "not-an-object" })).toEqual(
+      Result.fail(["resourceTypes.repository.events.pull_request.opened must be an EventDefinition object"]),
+    );
+    expect(validate({ "pull request": validEvent })).toEqual(
+      Result.fail([
+        'resourceTypes.repository.events.pull request name "pull request" must be non-empty dot-separated alphanumeric/underscore/hyphen segments without whitespace',
+      ]),
+    );
+    expect(validate({ "pull_request.opened": { ...validEvent, extraField: true } })).toEqual(
+      Result.fail(["resourceTypes.repository.events.pull_request.opened.extraField is no field of a definition, which has description, payload"]),
+    );
+    expect(validate({ "pull_request.opened": { description: "   ", payload: v.object({}) } })).toEqual(
+      Result.fail(["resourceTypes.repository.events.pull_request.opened.description must be a non-empty string"]),
+    );
+    expect(validate({ "pull_request.opened": { description: "Opened", payload: v.string() } })).toEqual(
+      Result.fail(["resourceTypes.repository.events.pull_request.opened.payload must be a required Convex v.object(...) validator"]),
+    );
+    expect(validate({ "pull_request.opened": { description: "Opened", payload: v.optional(v.object({})) } })).toEqual(
+      Result.fail(["resourceTypes.repository.events.pull_request.opened.payload must be a required Convex v.object(...) validator"]),
+    );
+
+    expect(Result.isFailure(serializeEvent("bad name", validEvent))).toBe(true);
+    expect(Result.isFailure(serializeEvent("comment", { description: "", payload: v.object({}) }))).toBe(true);
+  });
+
+  test.each([
+    { name: "comment", valid: true },
+    { name: "pull_request.opened", valid: true },
+    { name: "pull_request.synchronize", valid: true },
+    { name: "check-run.completed", valid: true },
+    { name: "v2_event.sub-event.1", valid: true },
+    { name: "", valid: false },
+    { name: " ", valid: false },
+    { name: "pull request", valid: false },
+    { name: "pull_request. opened", valid: false },
+    { name: ".opened", valid: false },
+    { name: "opened.", valid: false },
+    { name: "a..b", valid: false },
+    { name: "a/b", valid: false },
+    { name: "__proto__", valid: false },
+    { name: "constructor", valid: false },
+    { name: "prototype", valid: false },
+  ])("EventNameSchema & isValidEventName handle $name -> $valid", ({ name, valid }) => {
+    expect(isValidEventName(name)).toBe(valid);
+    expect(Result.isSuccess(Schema.decodeUnknownResult(EventNameSchema)(name))).toBe(valid);
+  });
+
+  test("SerializedEventSchema rejects non-object payloads and SerializedResourceTypeSchema rejects duplicate event names", () => {
+    const validSerializedEvent = {
+      name: "pull_request.opened",
+      description: "A pull request was opened",
+      payload: { type: "object", value: { number: { fieldType: { type: "number" }, optional: false } } },
+    };
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedEventSchema)(validSerializedEvent))).toBe(true);
+    expect(Result.isFailure(Schema.decodeUnknownResult(SerializedEventSchema)({ ...validSerializedEvent, payload: { type: "string" } }))).toBe(true);
+    expect(Result.isFailure(Schema.decodeUnknownResult(SerializedEventSchema)({ ...validSerializedEvent, name: "bad name" }))).toBe(true);
+
+    const baseManifest = published(
+      Result.getOrThrow(extract({ gitHost: defineResourceProvider({ kind: "git-host", resourceTypes: { repository: baseRepoType } }) }, "git-host")),
+    );
+    const baseTypeJson = Option.getOrThrow(Arr.head(baseManifest.resourceTypes));
+    expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedResourceTypeSchema)({ ...baseTypeJson, events: [validSerializedEvent] }))).toBe(true);
+    expect(
+      Result.isFailure(Schema.decodeUnknownResult(SerializedResourceTypeSchema)({ ...baseTypeJson, events: [validSerializedEvent, validSerializedEvent] })),
+    ).toBe(true);
+  });
+
+  test("detects event conflicts across multi-export strict-superset variants and accepts matching events", () => {
+    const makeRepoWithEvents = (description: string) => ({
+      ...baseRepoType,
+      events: {
+        "pull_request.opened": { description, payload: v.object({ number: v.number() }) },
+      },
+    });
+    const branchId = segmentedId({
+      parts: [
+        { name: "owner", allowed: /^[a-z0-9-]+$/ },
+        { name: "name", allowed: /^[a-z0-9._-]+$/ },
+      ],
+      ignoresCase: true,
+      reach: "owner",
+    });
+    const branchType = defineResourceType({
+      module: "branches",
+      label: "Branches",
+      description: "Git branches",
+      spec: repoSpec,
+      resource: repoResource,
+      changes: v.object({}),
+      parent: v.object({}),
+      id: branchId,
+      createdIn: { id: branchId, readId: branchId.fromParts, write: (_s, { parts }) => ({ owner: parts.owner, name: parts.name }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
+      permissions: ["read"],
+      requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
+      operations: {},
+    });
+
+    const matching = Result.getOrThrow(
+      extract(
+        {
+          gitHost: defineResourceProvider({ kind: "git-host", resourceTypes: { repository: makeRepoWithEvents("PR opened") } }),
+          gitHostFull: defineResourceProvider({ kind: "git-host", resourceTypes: { repository: makeRepoWithEvents("PR opened"), branch: branchType } }),
+        },
+        "git-host",
+      ),
+    );
+    expect(matching.resourceTypes.map(({ events }) => Option.map(events, (list) => list.map(({ name }) => name)))).toEqual([
+      Option.some(["pull_request.opened"]),
+      Option.none(),
+    ]);
+
+    expect(
+      extract(
+        {
+          gitHost: defineResourceProvider({ kind: "git-host", resourceTypes: { repository: makeRepoWithEvents("PR opened") } }),
+          gitHostFull: defineResourceProvider({
+            kind: "git-host",
+            resourceTypes: { repository: makeRepoWithEvents("Different description"), branch: branchType },
+          }),
+        },
+        "git-host",
+      ),
+    ).toEqual(
+      Result.fail([
+        'The main entry exports multiple ResourceProviderDefinition values, but resourceTypes.repository in "gitHost" conflicts with superset export "gitHostFull"',
+      ]),
+    );
   });
 });

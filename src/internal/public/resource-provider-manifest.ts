@@ -1,6 +1,15 @@
 import { Array as Arr, Equal, Option, Predicate, Record, Result, Schema } from "effect";
 import { getSegmentedIdExample, getSegmentedIdMetadata, isSafeId, matchesWhole, type IdFormat, type ParsedId, type SegmentedIdMetadata } from "./ids";
-import type { OperationDefinition, OperationExecution, ResourceProviderDefinition, ResourceTypeDefinition, SetupDefinition } from "./provider";
+import {
+  EVENT_NAME_PATTERN,
+  isValidEventName,
+  type EventDefinition,
+  type OperationDefinition,
+  type OperationExecution,
+  type ResourceProviderDefinition,
+  type ResourceTypeDefinition,
+  type SetupDefinition,
+} from "./provider";
 import {
   isConvexValidator,
   SerializedObjectFieldSchema,
@@ -115,6 +124,13 @@ const argumentNameError = (value: string): Option.Option<string> => {
   return JS_RESERVED_WORDS.has(value) ? Option.some(`"${value}" is a reserved JavaScript keyword`) : Option.none();
 };
 
+const eventNameError = (value: string): Option.Option<string> => {
+  if (!EVENT_NAME_PATTERN.test(value)) {
+    return Option.some("must be non-empty dot-separated alphanumeric/underscore/hyphen segments without whitespace");
+  }
+  return UNSAFE_PROPERTY_NAMES.has(value) ? Option.some("cannot be a reserved Object property name") : Option.none();
+};
+
 export const KindSchema = Schema.String.check(Schema.isPattern(KIND_PATTERN)).annotate({
   description: 'A resource provider kind in lowercase kebab-case, e.g. "observability" or "object-store".',
 });
@@ -141,6 +157,25 @@ export const ResourceTypeNameSchema = Schema.String.check(
   description:
     'A JavaScript identifier (including keywords) or a lowercase kebab-case name starting with a letter, such as "generative-inference". The names "__proto__", "constructor" and "prototype" are reserved.',
 });
+
+export const EventNameSchema = Schema.String.check(
+  Schema.isPattern(EVENT_NAME_PATTERN),
+  Schema.makeFilter((value: string) => (UNSAFE_PROPERTY_NAMES.has(value) ? `"${value}" is a reserved Object property name` : true)),
+).annotate({
+  description:
+    'A non-empty dot-separated resource event name made of alphanumeric, underscore, or hyphen segments (e.g. "pull_request.opened" or "comment"). The names "__proto__", "constructor" and "prototype" are reserved.',
+});
+
+export const SerializedEventSchema = Schema.Struct({
+  name: EventNameSchema,
+  description: Schema.NonEmptyString,
+  payload: SerializedValidatorSchema,
+}).check(
+  Schema.makeFilter((event) =>
+    event.payload.type === "object" ? true : `events.${event.name}.payload must be a serialized object validator (got "${event.payload.type}")`,
+  ),
+);
+export type SerializedEvent = typeof SerializedEventSchema.Type;
 
 export const SerializedIdArgumentSchema = Schema.Struct({
   argument: Schema.NonEmptyString,
@@ -244,7 +279,19 @@ export const SerializedResourceTypeSchema = Schema.Struct({
   /** Optional cross-resource deploy-time `setup` contract; none when the resource type declares no `setup`. */
   setup: Schema.OptionFromOptionalKey(SerializedSetupSchema),
   operations: Schema.Array(SerializedOperationSchema),
-});
+  /** Optional typed events emitted by this resource type; omitted in published JSON when empty. */
+  events: Schema.OptionFromOptionalKey(Schema.Array(SerializedEventSchema)),
+}).check(
+  Schema.makeFilter((resourceType) => {
+    if (Option.isNone(resourceType.events)) return true;
+    const seen = new Set<string>();
+    for (const event of resourceType.events.value) {
+      if (seen.has(event.name)) return `events declares "${event.name}" more than once`;
+      seen.add(event.name);
+    }
+    return true;
+  }),
+);
 export type SerializedResourceType = typeof SerializedResourceTypeSchema.Type;
 
 /** The `jive.resourceProvider` metadata written into a resource provider's published package.json. */
@@ -267,6 +314,8 @@ export const isValidResourceTypeName = (value: unknown): value is string => type
 
 /** Checks whether a value is a valid argument name (non-reserved JS identifier, excluding Object prototype keys). */
 export const isValidArgumentName = (value: unknown): value is string => typeof value === "string" && Option.isNone(argumentNameError(value));
+
+export { isValidEventName };
 
 /** Checks whether an exported value has the top-level shape of a `ResourceProviderDefinition`. */
 export const isResourceProviderDefinition = (value: unknown): value is ResourceProviderDefinition =>
@@ -725,6 +774,7 @@ const SETUP_FIELDS = Object.keys({ requires: true, authorizeOn: true, resourceAr
   keyof SetupDefinition,
   true
 >);
+const EVENT_FIELDS = Object.keys({ description: true, payload: true } satisfies Record<keyof EventDefinition, true>);
 
 /**
  * Refuses a field the definition doesn't have. An old name or a typo compiles beside the defaults a definition spreads, and
@@ -839,6 +889,70 @@ export const serializeSetup = (setup: SetupDefinition, path = "setup"): Result.R
     (error) => `${path} failed schema validation: ${error.message}`,
   );
 };
+
+const validateEvent = (
+  input: Checked & {
+    readonly name: string;
+    readonly event: unknown;
+  },
+): Option.Option<SerializedEvent> => {
+  const { label, problems, name, event } = input;
+  const maybeNameError = eventNameError(name);
+  if (Option.isSome(maybeNameError)) {
+    problems.push(`${label} name ${JSON.stringify(name)} ${maybeNameError.value}`);
+  }
+  if (!Predicate.isObject(event)) {
+    problems.push(`${label} must be an EventDefinition object`);
+    return Option.none();
+  }
+  refuseUnknownFields({ label, problems, definition: event, fields: EVENT_FIELDS });
+
+  const maybeRawDescription = Record.get(event, "description");
+  const maybeDescription = Option.filter(maybeRawDescription, (value): value is string => isNonBlank(value));
+  if (Option.isNone(maybeDescription)) {
+    problems.push(`${label}.description must be a non-empty string`);
+  }
+
+  const maybeRawPayload = Record.get(event, "payload");
+  const serializePayload = (): Option.Option<SerializedValidator> => {
+    if (Option.isSome(maybeRawPayload) && isRequiredObjectValidator(maybeRawPayload.value)) {
+      return valueOrProblem(serializeValidator(maybeRawPayload.value, `${label}.payload`), problems);
+    }
+    problems.push(`${label}.payload must be a required Convex v.object(...) validator`);
+    return Option.none();
+  };
+  const maybePayload = serializePayload();
+
+  if (Option.isSome(maybeNameError)) return Option.none();
+  return Option.map(Option.all({ description: maybeDescription, payload: maybePayload }), ({ description, payload }) => ({
+    name,
+    description,
+    payload,
+  }));
+};
+
+/**
+ * Validates and serializes a single {@link EventDefinition} into its decoded {@link SerializedEvent}, for use by
+ * `jive-abstract-connector`'s `connection.schema` and manifest builders without duplicating serialization logic.
+ */
+export const serializeEvent = (name: string, event: EventDefinition, path = `events.${name}`): Result.Result<SerializedEvent, string> => {
+  const problems: Array<string> = [];
+  const maybeSerialized = validateEvent({ label: path, problems, name, event });
+  if (problems.length > 0 || Option.isNone(maybeSerialized)) {
+    return Result.fail(problems.length > 0 ? problems.join("; ") : `${path} could not be serialized`);
+  }
+  return Result.mapError(
+    Schema.decodeUnknownResult(Schema.toType(SerializedEventSchema))(maybeSerialized.value),
+    (error) => `${path} failed schema validation: ${error.message}`,
+  );
+};
+
+/**
+ * Validates and serializes a resource type's `events` map into a list of {@link SerializedEvent} entries, for use by
+ * `jive-abstract-connector`'s `connection.schema` and manifest builders.
+ */
+export const serializeEvents = (events: Readonly<Record<string, EventDefinition>>, path = "events"): Result.Result<ReadonlyArray<SerializedEvent>, string> =>
+  Result.all(Object.entries(events).map(([name, event]) => serializeEvent(name, event, `${path}.${name}`)));
 
 const validateOperation = (
   input: Checked & {
@@ -991,6 +1105,20 @@ const validateResourceType = (
     ),
   );
 
+  const validateTypeEvents = (): Option.Option<ReadonlyArray<SerializedEvent>> => {
+    const maybeRawEventsField = Record.get(type, "events");
+    if (Option.isNone(maybeRawEventsField)) return Option.none();
+    if (!Predicate.isObject(maybeRawEventsField.value)) {
+      problems.push(`${label}.events must be a record of EventDefinition objects`);
+      return Option.none();
+    }
+    const eventEntries = Object.entries<unknown>(maybeRawEventsField.value);
+    if (eventEntries.length === 0) return Option.none();
+    const serialized = Arr.getSomes(eventEntries.map(([name, event]) => validateEvent({ label: `${label}.events.${name}`, problems, name, event })));
+    return serialized.length > 0 ? Option.some(serialized) : Option.none();
+  };
+  const maybeEvents = validateTypeEvents();
+
   return Option.map(Option.all({ shapes: maybeShapes, requires: maybeRequires }), ({ shapes, requires }) => ({
     name: typeName,
     module: type.module,
@@ -1002,6 +1130,7 @@ const validateResourceType = (
     idParts: Option.map(maybeIdMetadata, ({ parts }) => parts.map(({ name }) => name)),
     setup: maybeSetup,
     operations,
+    events: maybeEvents,
   }));
 };
 

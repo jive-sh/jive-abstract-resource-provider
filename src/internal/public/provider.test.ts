@@ -8,6 +8,7 @@ import {
   defineResourceProvider,
   defineResourceType,
   getResourceType,
+  isValidEventName,
   isWatchableOperation,
   OPERATION_DEFAULTS,
   operationExecutionOf,
@@ -15,17 +16,21 @@ import {
   setupArgValidators,
   type ComponentName,
   type ConnectorComponentApi,
+  type EventDefinition,
+  type EventNamesOf,
+  type EventPayloadOf,
   type OperationDefinition,
   type OperationExecution,
   type ProviderComponentApi,
   type ProviderDefinition,
+  type ResourceEvent,
   type ResourceProviderDefinition,
   type ResourceRef,
   type ResourceRefOf,
   type SetupArgs,
 } from "./provider";
 import { serializeObjectField, serializePropertyValidators, serializeValidator, type SerializedValidator } from "./serializer";
-import { ensuredOf, grant, resourceRef, resourceRefOf, unavailable } from "./validators";
+import { ensuredOf, eventSchemaValidator, grant, resourceEventValidator, resourceRef, resourceRefOf, serializedEvent, unavailable } from "./validators";
 
 const bucketId = segmentedId({
   parts: [
@@ -554,5 +559,233 @@ describe("provider DSL", () => {
     );
     expect(() => defineWith({ execution: "query", watchable: "yes" })).toThrow("has non-boolean watchable");
     expect(() => defineWith({ execution: "http" })).toThrow('has invalid execution "http": expected "action", "mutation", or "query"');
+  });
+
+  test("defineResourceType defaults events to {} when omitted and preserves typed EventNamesOf and EventPayloadOf when declared", () => {
+    // Existing providers omitting `events` default to `{}` with `EventNamesOf` equal to `never`.
+    expect(objectStore.resourceTypes.bucket.events).toEqual({});
+    expect(packageRegistry.resourceTypes.package.events).toEqual({});
+
+    type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+    type BucketEventNames = EventNamesOf<typeof objectStore.resourceTypes.bucket>;
+    type PackageEventNames = EventNamesOf<typeof packageRegistry.resourceTypes.package>;
+    const _bucketHasNoEvents: Equal<BucketEventNames, never> = true;
+    const _packageHasNoEvents: Equal<PackageEventNames, never> = true;
+
+    const repoId = segmentedId({
+      parts: [
+        { name: "owner", allowed: /^[a-z0-9-]+$/ },
+        { name: "name", allowed: /^[a-z0-9._-]+$/ },
+      ],
+      ignoresCase: true,
+      reach: "owner",
+    });
+
+    const repoSpec = v.object({ owner: v.string(), name: v.string() });
+    const repoResource = v.object({ id: v.string(), ...repoSpec.fields });
+    const openedPayload = v.object({
+      number: v.number(),
+      title: v.string(),
+      headSha: v.string(),
+      draft: v.optional(v.boolean()),
+    });
+
+    const gitHost = defineResourceProvider({
+      kind: "git-host",
+      resourceTypes: {
+        repository: defineResourceType({
+          module: "repositories",
+          label: "Repositories",
+          description: "Git repositories",
+          spec: repoSpec,
+          resource: repoResource,
+          changes: v.object({}),
+          parent: v.object({}),
+          id: repoId,
+          createdIn: { id: repoId, readId: repoId.fromParts, write: (_s, { parts }) => ({ owner: parts.owner, name: parts.name }) },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["read", "write"],
+          requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+          operations: {},
+          events: {
+            "pull_request.opened": {
+              description: "A pull request was opened",
+              payload: openedPayload,
+            },
+            "pull_request.synchronize": {
+              description: "New commits were pushed to an open pull request",
+              payload: v.object({
+                number: v.number(),
+                beforeSha: v.string(),
+                afterSha: v.string(),
+              }),
+            },
+            comment: {
+              description: "A comment was posted",
+              payload: v.object({ body: v.string(), author: v.string() }),
+            },
+          },
+        }),
+        packageWithSetupAndEvents: defineResourceType({
+          module: "packages",
+          label: "Packages",
+          description: "Packages with both setup and events",
+          spec: repoSpec,
+          resource: repoResource,
+          changes: v.object({}),
+          parent: v.object({}),
+          id: repoId,
+          createdIn: { id: repoId, readId: repoId.fromParts, write: (_s, { parts }) => ({ owner: parts.owner, name: parts.name }) },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["read", "write"],
+          requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
+          setup: {
+            ...SETUP_DEFAULTS,
+            requires: "write",
+            resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+            returns: ensuredOf(repoResource),
+          },
+          operations: {},
+          events: {
+            "release.published": {
+              description: "A release was published",
+              payload: v.object({ tag: v.string() }),
+            },
+          },
+        }),
+      },
+    });
+
+    const repoType = gitHost.resourceTypes.repository;
+    const pkgType = gitHost.resourceTypes.packageWithSetupAndEvents;
+    expect(Object.keys(repoType.events)).toEqual(["pull_request.opened", "pull_request.synchronize", "comment"]);
+    expect(Object.keys(pkgType.events)).toEqual(["release.published"]);
+    expect(Option.isSome(pkgType.setup)).toBe(true);
+
+    type RepoEventNames = EventNamesOf<typeof repoType>;
+    type OpenedPayload = EventPayloadOf<typeof repoType, "pull_request.opened">;
+    type SyncPayload = EventPayloadOf<typeof repoType, "pull_request.synchronize">;
+    type CommentPayload = EventPayloadOf<typeof repoType, "comment">;
+    type PkgEventNames = EventNamesOf<typeof pkgType>;
+    type ReleasePayload = EventPayloadOf<typeof pkgType, "release.published">;
+
+    const _repoNamesMatch: Equal<RepoEventNames, "pull_request.opened" | "pull_request.synchronize" | "comment"> = true;
+    const _openedMatches: Equal<OpenedPayload, Infer<typeof openedPayload>> = true;
+    const _syncMatches: Equal<SyncPayload, { number: number; beforeSha: string; afterSha: string }> = true;
+    const _commentMatches: Equal<CommentPayload, { body: string; author: string }> = true;
+    const _pkgNamesMatch: Equal<PkgEventNames, "release.published"> = true;
+    const _releaseMatches: Equal<ReleasePayload, { tag: string }> = true;
+
+    const sampleEvent: ResourceEvent<OpenedPayload> = {
+      provider: "git-host",
+      resourceType: "repository",
+      instance: "jive-sh/jive",
+      eventType: "pull_request.opened",
+      eventId: "evt_123",
+      occurredAt: 1_700_000_000_000,
+      payload: { number: 42, title: "Add typed events", headSha: "abc123" },
+    };
+    const genericEvent: ResourceEvent = sampleEvent;
+
+    expect([_bucketHasNoEvents, _packageHasNoEvents, _repoNamesMatch, _openedMatches, _syncMatches, _commentMatches, _pkgNamesMatch, _releaseMatches]).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(genericEvent.eventType).toBe("pull_request.opened");
+    expect(sampleEvent.payload.number).toBe(42);
+  });
+
+  test("defineResourceType validates event names and rejects empty, whitespace, malformed, and prototype names", () => {
+    const validEvent: EventDefinition = { description: "An event", payload: v.object({ id: v.string() }) };
+    const defineWithEvents = (events: Readonly<Record<string, EventDefinition>>) =>
+      defineResourceType({
+        module: "buckets",
+        label: "Buckets",
+        description: "Buckets",
+        spec: bucketSpec,
+        resource: v.object({ id: v.string() }),
+        changes: v.object({}),
+        parent: v.object({}),
+        id: bucketId,
+        createdIn: { id: bucketId, readId: bucketId.fromParts, write: (_s, { parts }) => ({ account: parts.account, name: parts.name }) },
+        listedIn: "everything",
+        idAfterChanges: () => "unchanged",
+        permissions: ["read"],
+        requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
+        operations: {},
+        events,
+      });
+
+    for (const validName of ["comment", "pull_request.opened", "pull_request.synchronize", "check-run.completed", "v2.issue_comment.created"]) {
+      expect(isValidEventName(validName)).toBe(true);
+      expect(Object.keys(defineWithEvents({ [validName]: validEvent }).events)).toEqual([validName]);
+    }
+
+    for (const invalidName of [
+      "",
+      " ",
+      "  ",
+      "pull request",
+      "pull_request. opened",
+      "pull_request.opened ",
+      " pull_request.opened",
+      "comment\n",
+      "comment\t1",
+      ".opened",
+      "opened.",
+      "pull_request..opened",
+      "pull_request/opened",
+      "pull_request*",
+      "__proto__",
+      "constructor",
+      "prototype",
+    ]) {
+      expect(isValidEventName(invalidName)).toBe(false);
+      const eventsMap: Readonly<Record<string, EventDefinition>> = Object.fromEntries([[invalidName, validEvent]]);
+      expect(() => defineWithEvents(eventsMap)).toThrow("has invalid name");
+    }
+  });
+
+  test("resourceEventValidator, eventSchemaValidator, and serializedEvent produce canonical Convex validators", () => {
+    expect(serializedEvent).toBe(eventSchemaValidator);
+
+    const serializedResourceEvent = Result.getOrThrow(serializeValidator(resourceEventValidator, "resourceEventValidator"));
+    expect(serializedResourceEvent).toEqual({
+      type: "object",
+      value: {
+        provider: { fieldType: { type: "string" }, optional: false },
+        resourceType: { fieldType: { type: "string" }, optional: false },
+        instance: { fieldType: { type: "string" }, optional: false },
+        eventType: { fieldType: { type: "string" }, optional: false },
+        eventId: { fieldType: { type: "string" }, optional: false },
+        occurredAt: { fieldType: { type: "number" }, optional: false },
+        payload: {
+          fieldType: {
+            type: "record",
+            keys: { type: "string" },
+            values: { fieldType: { type: "any" }, optional: false },
+          },
+          optional: false,
+        },
+      },
+    });
+
+    const serializedEventSchema = Result.getOrThrow(serializeValidator(eventSchemaValidator, "eventSchemaValidator"));
+    expect(serializedEventSchema).toEqual({
+      type: "object",
+      value: {
+        name: { fieldType: { type: "string" }, optional: false },
+        description: { fieldType: { type: "string" }, optional: false },
+        payload: { fieldType: { type: "any" }, optional: false },
+      },
+    });
   });
 });
