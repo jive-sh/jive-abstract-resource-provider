@@ -483,4 +483,93 @@ export const gitHost = defineResourceProvider({
     expect(published).toEqual(manifest);
     await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
   });
+
+  test("round-trips a built provider declaring permissionCapabilities and omits it where undeclared", async () => {
+    const publicIndexUrl = pathToFileURL(resolve(import.meta.dir, "../../index.ts")).href;
+    const dir = writeFixture(
+      "package-registry-capabilities",
+      `import { v } from "convex/values";
+import { defineResourceProvider, defineResourceType, segmentedId } from ${JSON.stringify(publicIndexUrl)};
+
+const packageId = segmentedId({
+  parts: [
+    { name: "organization", allowed: /^[a-z0-9-]+$/ },
+    { name: "name", allowed: /^[a-z0-9._-]+$/ },
+  ],
+  ignoresCase: false,
+  reach: "organization",
+});
+
+const scopeId = segmentedId({
+  parts: [{ name: "organization", allowed: /^[a-z0-9-]+$/ }],
+  ignoresCase: false,
+  reach: "organization",
+});
+
+export const packageRegistry = defineResourceProvider({
+  kind: "package-registry",
+  resourceTypes: {
+    package: defineResourceType({
+      module: "packages",
+      label: "Packages",
+      description: "Published packages",
+      spec: v.object({ organization: v.string(), name: v.string() }),
+      resource: v.object({ id: v.string(), organization: v.string(), name: v.string() }),
+      changes: v.object({}),
+      parent: v.object({}),
+      id: packageId,
+      createdIn: { id: packageId, readId: packageId.fromParts, write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
+      permissions: ["publish", "administer"],
+      permissionCapabilities: {
+        publish: ["Create new packages", "Register initial GitHub Actions trusted publishers"],
+        administer: ["Update trusted publishers or visibility on existing packages", "Unpublish packages"],
+      },
+      requires: { create: "publish", get: "publish", list: "publish", update: "administer", remove: "administer" },
+      operations: {},
+    }),
+    scope: defineResourceType({
+      module: "scopes",
+      label: "Scopes",
+      description: "Registry scopes",
+      spec: v.object({ organization: v.string() }),
+      resource: v.object({ id: v.string(), organization: v.string() }),
+      changes: v.object({}),
+      parent: v.object({}),
+      id: scopeId,
+      createdIn: { id: scopeId, readId: scopeId.fromParts, write: (_s, { parts }) => ({ organization: parts.organization }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
+      permissions: ["read"],
+      requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
+      operations: {},
+    }),
+  },
+});
+`,
+      "jive-resource-provider-package-registry",
+    );
+
+    const manifest = await runFs(
+      inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-package-registry", maybeConfiguredKind: Option.none() }),
+    );
+    const pkgType = Option.getOrThrow(Option.fromUndefinedOr(manifest.resourceTypes[0]));
+    const scopeType = Option.getOrThrow(Option.fromUndefinedOr(manifest.resourceTypes[1]));
+    expect(pkgType.permissionCapabilities).toEqual(
+      Option.some({
+        publish: ["Create new packages", "Register initial GitHub Actions trusted publishers"],
+        administer: ["Update trusted publishers or visibility on existing packages", "Unpublish packages"],
+      }),
+    );
+    expect(scopeType.permissionCapabilities).toEqual(Option.none());
+
+    await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
+    const rawBuiltManifest = await Bun.file(join(dir, BUILT_MANIFEST_PATH)).text();
+    expect(rawBuiltManifest).toContain('"permissionCapabilities"');
+    expect(rawBuiltManifest).toContain('"Create new packages"');
+    const published = await runFs(readPublishedResourceProviderManifest(dir));
+    expect(published).toEqual(manifest);
+    await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
+  });
 });

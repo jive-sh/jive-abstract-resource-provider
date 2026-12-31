@@ -31,7 +31,7 @@ can import it directly.
 
 - **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `SETUP_DEFAULTS`, `getResourceType`, `isValidEventName`, `operationExecutionOf`, `isWatchableOperation`, `setupArgValidators`
 - **ID formats**: `segmentedId`, `segmentedIdWithExample`, `isSafeId`, `getSegmentedIdMetadata`, `getSegmentedIdExample`, and types `IdFormat`, `IdPart`, `ParsedId`, `SegmentedIdInput`, `SegmentedIdMetadata`
-- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `EventDefinition`, `EventNamesOf`, `EventPayloadOf`, `ResourceEvent`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationExecution`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
+- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `PermissionCapabilities`, `EventDefinition`, `EventNamesOf`, `EventPayloadOf`, `ResourceEvent`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationExecution`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
 - **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `resourceRef`, `resourceRefOf`, `resourceEventValidator`, `eventSchemaValidator`, `serializedEvent`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
 - **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `SETUP_ACTION`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `OperationExecutionSchema`, `IdentifierSchema`, `ArgumentNameSchema`, `ResourceTypeNameSchema`, `EventNameSchema`, `isValidArgumentName`, `isValidResourceTypeName`, `isValidEventName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedSetupSchema`, `SerializedResourceArgumentSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedEventSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `serializeSetup`, `serializeEvent`, `serializeEvents`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
 
@@ -135,6 +135,30 @@ repository: defineResourceType({
 - `pinnedPermissions` names only the type's own `permissions`, each once; the build refuses any other list. A type that leaves
   it out pins none, and `defineResourceType` gives it `[]`.
 - It isn't part of the published `jive.resourceProvider` manifest.
+
+### Permission capabilities (`permissionCapabilities`)
+
+A resource type may declare canonical plain-English bulleted capabilities enabled by each permission (0.16.0), so
+resource providers—rather than individual connectors or the app—own what each permission allows on that resource type:
+
+```ts
+package: defineResourceType({
+  // ...standard fields...
+  permissions: ["publish", "administer"],
+  permissionCapabilities: {
+    publish: ["Create new packages", "Register initial GitHub Actions trusted publishers"],
+    administer: ["Update trusted publishers or visibility on existing packages", "Unpublish packages"],
+  },
+  requires: { create: "publish", get: "publish", list: "publish", update: "administer", remove: "administer" },
+  operations: {},
+}),
+```
+
+- `permissionCapabilities` is optional on `defineResourceType`: omitting it defaults `permissionCapabilities` to `{}`
+  for backward compatibility with pre-0.16.0 providers and omits `"permissionCapabilities"` from the published
+  `jive.resourceProvider` JSON (`Option.none()` when decoded).
+- When provided, TypeScript and contract validation enforce complete coverage: every declared permission must have a
+  non-empty array of non-blank capability strings, and unknown or reserved Object prototype keys are rejected.
 
 ### Typed resource events (`events`)
 
@@ -279,7 +303,7 @@ Both `build` and `audit` load the built main entry and fail on any violation of:
 2. **Name and kind alignment**: `provider.kind` must be lowercase kebab-case and match the package name (`jive-resource-provider-<kind>` or org-scoped name / `jive.provider.kind`).
 3. **Valid resource type names and unique modules**. A `resourceTypes` key can be a JavaScript identifier (including keywords like `"package"`) or a lowercase kebab-case name starting with a letter, like `"generative-inference"`. Use the exact key in `setup.resourceArguments` and operation `idArguments`. The names `__proto__`, `constructor` and `prototype` are reserved. Each `module` and custom operation name must be a non-reserved JavaScript identifier. Module names must be unique and cannot be `"connection"`.
 4. **No CRUD, `setup`, or reserved-argument collisions**: no `operations` key may collide with `create`, `get`, `list`, `update`, `remove`, or `setup`, and no operation or `setup` argument may collide with reserved call arguments (`id`, `parts`, `connection`, `caller`, `token`, `ctx`, `immutableIds`, `maybeImmutableIds`, `changes`, `parent`, or `spec` unless `authorizeOn: "createdIn"`), Object prototype property names (`__proto__`, `constructor`, `prototype`), or another argument of the same `setup` contract. Every operation says what its `id` names in `authorizeOn` and which arguments are ids in `idArguments` (`OPERATION_DEFAULTS` sets a resource and none); every `setup` contract sets `authorizeOn`, `resourceArguments`, `args`, `requires`, and a required `returns` validator (`SETUP_DEFAULTS` sets `"resource"` and `{}`). A field neither has is refused: an old name such as `authorizeAt`, or a typo, would otherwise leave the default in place.
-5. **Permission completeness and cross-resource references**: every permission named in CRUD `requires`, `setup.requires`, operation `requires`, operation `idArguments`, and `pinnedPermissions` must exist in the target resource type's `permissions`. Every `setup.resourceArguments` entry must reference a valid lowercase kebab-case `provider` kind and a valid `resourceType` key.
+5. **Permission completeness and cross-resource references**: every permission named in CRUD `requires`, `setup.requires`, operation `requires`, operation `idArguments`, and `pinnedPermissions` must exist in the target resource type's `permissions`. When a resource type declares non-empty `permissionCapabilities`, every key must be a declared permission (no unknown or prototype keys), every declared permission must be covered, and each entry must be a non-empty array of non-blank strings. Every `setup.resourceArguments` entry must reference a valid lowercase kebab-case `provider` kind and a valid `resourceType` key.
 6. **ID safety and round-tripping**: `id` (and distinct `createdIn.id` / `listedIn.id` formats) must reject unsafe characters (`*`, `..`, `.`, `?`, `#`, `%`, `\`, whitespace, control characters, non-ASCII, empty segments) and round-trip `fromParts` and `parseId` cleanly under `isSafeId`. A `segmentedId` is checked with each of those in place of each of its parts, on an id made of samples that fit its patterns. A part no sample fits, such as one with a fixed prefix, fails the build by name, since nothing would show what it lets through: define that id with `segmentedIdWithExample({ parts, ignoresCase, reach, example })`, whose `example` gives a valid text for each part.
 
 ## Published `jive.resourceProvider` manifest
@@ -329,11 +353,12 @@ During `jive-resource-provider cicd build`, the CLI writes a serialized `jive.re
 ```
 
 Consumers such as `@jive-sh/jive`, `jive-abstract-organization`, and `@jive-sh/app` can decode this block directly with
-`ResourceProviderManifestSchema` from published npm metadata without executing package code. Six keys are there only when they
-are set: `idParts` on a type whose id is a `segmentedId`, `setup` on a type declaring a cross-resource `setup` contract,
-`events` on a type declaring one or more resource events, `authorizeAt: "createdIn"` on a `setup` or operation whose
-`authorizeOn` is `"createdIn"`, `execution` on an operation whose execution kind is `"mutation"` or `"query"`, and
-`watchable: true` on a watchable `"query"` operation. Decoded, each is an `Option`.
+`ResourceProviderManifestSchema` from published npm metadata without executing package code. Seven keys are there only when they
+are set: `permissionCapabilities` on a type declaring plain-English permission capabilities, `idParts` on a type whose id is a
+`segmentedId`, `setup` on a type declaring a cross-resource `setup` contract, `events` on a type declaring one or more resource
+events, `authorizeAt: "createdIn"` on a `setup` or operation whose `authorizeOn` is `"createdIn"`, `execution` on an operation
+whose execution kind is `"mutation"` or `"query"`, and `watchable: true` on a watchable `"query"` operation. Decoded, each is an
+`Option`.
 `validateResourceProvider` and `extractResourceProviderManifest` answer the decoded form, which
 `Schema.encodeSync(ResourceProviderManifestSchema)` turns into the published JSON.
 

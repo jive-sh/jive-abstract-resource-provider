@@ -59,6 +59,9 @@ export interface EventDefinition<Payload extends Shape = Shape> {
 /** Empty events map for a resource type that declares no events. */
 type NoEvents = Readonly<Record<never, EventDefinition>>;
 
+/** Canonical plain-English bulleted capabilities enabled by each permission on a resource type. */
+export type PermissionCapabilities<Permission extends string = string> = Readonly<Record<Permission, ReadonlyArray<string>>>;
+
 /** A resource event emitted by a connector for an instance of a provider's resource type. */
 export interface ResourceEvent<Payload extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
   readonly provider: string;
@@ -132,6 +135,12 @@ export interface ResourceTypeDefinition<
    * field, which pins none either.
    */
   readonly pinnedPermissions: ReadonlyArray<Permission>;
+  /**
+   * Canonical plain-English bulleted capabilities enabled by each permission on this resource type (for example,
+   * `{ publish: ["Create new packages", ...], administer: ["Unpublish packages"] }`). Empty (`{}`) when a type
+   * declares none; a type a provider defined before 0.16.0 has no such field, which declares none either.
+   */
+  readonly permissionCapabilities: PermissionCapabilities;
   /** Which permission each function needs: the grant the component checks before any call to the system. */
   readonly requires: {
     readonly create: Permission;
@@ -266,16 +275,24 @@ type ResourceTypeInput<
   Module extends string,
 > = Omit<
   ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, NoEvents>,
-  "setup" | "pinnedPermissions" | "events"
+  "setup" | "pinnedPermissions" | "permissionCapabilities" | "events"
 > & {
   readonly module: Module;
-} & PinnedPermissionsInput<Permission>;
+} & PinnedPermissionsInput<Permission> &
+  PermissionCapabilitiesInput<Permission>;
 
 /** A type's pinned permissions as `defineResourceType` takes them: a type that names none pins none. */
 type PinnedPermissionsInput<Permission extends string> =
   Record<never, never> | Pick<ResourceTypeDefinition<Shape, Shape, Shape, Shape, Permission>, "pinnedPermissions">;
 
-/** Declares one of a provider's resource types, with its functions typed by its spec, parent, changes, ids, optional `setup`, and optional `events`. */
+/** A type's permission capabilities as `defineResourceType` takes them: omit to declare none, or describe every declared permission. */
+type PermissionCapabilitiesInput<Permission extends string> =
+  Record<never, never> | { readonly permissionCapabilities: PermissionCapabilities<NoInfer<Permission>> };
+
+/**
+ * Declares one of a provider's resource types, with its functions typed by its spec, parent, changes, ids, optional
+ * `permissionCapabilities`, optional `setup`, and optional `events`.
+ */
 export function defineResourceType<
   Spec extends Shape,
   Resource extends Shape,
@@ -352,8 +369,9 @@ export function defineResourceType<
   readonly module: Module;
 };
 export function defineResourceType(
-  type: Omit<ResourceTypeDefinition, "setup" | "pinnedPermissions" | "events"> &
+  type: Omit<ResourceTypeDefinition, "setup" | "pinnedPermissions" | "permissionCapabilities" | "events"> &
     PinnedPermissionsInput<string> &
+    PermissionCapabilitiesInput<string> &
     (Record<never, never> | { readonly setup: SetupDefinition }) &
     (Record<never, never> | { readonly events: Readonly<Record<string, EventDefinition>> }),
 ): ResourceTypeDefinition {
@@ -399,10 +417,11 @@ export function defineResourceType(
     events = type.events;
   }
   const pinnedPermissions = "pinnedPermissions" in type ? type.pinnedPermissions : [];
+  const permissionCapabilities: PermissionCapabilities = "permissionCapabilities" in type ? type.permissionCapabilities : {};
   if ("setup" in type) {
-    return { ...type, pinnedPermissions, events, setup: Option.some(type.setup) };
+    return { ...type, pinnedPermissions, permissionCapabilities, events, setup: Option.some(type.setup) };
   }
-  return { ...type, pinnedPermissions, events, setup: Option.none() };
+  return { ...type, pinnedPermissions, permissionCapabilities, events, setup: Option.none() };
 }
 
 /** The event names declared on a {@link ResourceTypeDefinition}, or `never` when it declares none. */

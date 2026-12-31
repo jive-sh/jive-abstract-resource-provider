@@ -39,6 +39,7 @@ export {
   type OperationArgs,
   type OperationDefinition,
   type OperationExecution,
+  type PermissionCapabilities,
   type ProviderComponentApi,
   type ProviderDefinition,
   type ResourceEvent,

@@ -113,6 +113,8 @@ const JS_RESERVED_WORDS = new Set([
 const RESERVED_MODULE_NAMES = new Set(["connection"]);
 const UNSAFE_PROPERTY_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
+const isNonBlank = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+
 const resourceTypeNameError = (value: string): Option.Option<string> => {
   if (!RESOURCE_TYPE_NAME_PATTERN.test(value)) return Option.some("must be an identifier or a lowercase kebab-case name starting with a letter");
   return UNSAFE_PROPERTY_NAMES.has(value) ? Option.some("cannot be a reserved Object property name") : Option.none();
@@ -263,6 +265,8 @@ export const SerializedResourceTypeSchema = Schema.Struct({
   label: Schema.NonEmptyString,
   description: Schema.NonEmptyString,
   permissions: Schema.Array(Schema.NonEmptyString),
+  /** Optional plain-English bulleted capabilities enabled by each permission; omitted in published JSON when empty. */
+  permissionCapabilities: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Array(Schema.NonEmptyString))),
   requires: Schema.Struct({
     create: Schema.NonEmptyString,
     get: Schema.NonEmptyString,
@@ -283,11 +287,41 @@ export const SerializedResourceTypeSchema = Schema.Struct({
   events: Schema.OptionFromOptionalKey(Schema.Array(SerializedEventSchema)),
 }).check(
   Schema.makeFilter((resourceType) => {
-    if (Option.isNone(resourceType.events)) return true;
-    const seen = new Set<string>();
-    for (const event of resourceType.events.value) {
-      if (seen.has(event.name)) return `events declares "${event.name}" more than once`;
-      seen.add(event.name);
+    if (Option.isSome(resourceType.events)) {
+      const seen = new Set<string>();
+      for (const event of resourceType.events.value) {
+        if (seen.has(event.name)) return `events declares "${event.name}" more than once`;
+        seen.add(event.name);
+      }
+    }
+    if (Option.isSome(resourceType.permissionCapabilities)) {
+      const capabilities = resourceType.permissionCapabilities.value;
+      const entries = Object.entries(capabilities);
+      if (entries.length === 0) {
+        return "permissionCapabilities must not be empty when present";
+      }
+      const declaredPermissions = new Set(resourceType.permissions);
+      for (const [permission, items] of entries) {
+        if (UNSAFE_PROPERTY_NAMES.has(permission)) {
+          return `permissionCapabilities.${permission} cannot be a reserved Object property name`;
+        }
+        if (!declaredPermissions.has(permission)) {
+          return `permissionCapabilities names ${JSON.stringify(permission)}, which is not in permissions (${resourceType.permissions.join(", ")})`;
+        }
+        if (items.length === 0) {
+          return `permissionCapabilities.${permission} must be a non-empty array of non-blank strings`;
+        }
+        for (const item of items) {
+          if (!isNonBlank(item)) {
+            return `permissionCapabilities.${permission} contains a blank capability description`;
+          }
+        }
+      }
+      for (const permission of resourceType.permissions) {
+        if (!Record.has(capabilities, permission)) {
+          return `permissionCapabilities is missing an entry for declared permission "${permission}"`;
+        }
+      }
     }
     return true;
   }),
@@ -303,8 +337,6 @@ export const ResourceProviderManifestSchema = Schema.Struct({
 export type ResourceProviderManifest = typeof ResourceProviderManifestSchema.Type;
 
 const isValidIdentifier = (value: string): boolean => IDENTIFIER_PATTERN.test(value) && !JS_RESERVED_WORDS.has(value);
-
-const isNonBlank = (value: unknown): boolean => typeof value === "string" && value.trim().length > 0;
 
 /** Whether a built provider really holds a list where its type says so. `Array.isArray` itself would make its items `any`. */
 const isList = (value: unknown): boolean => Array.isArray(value);
@@ -639,6 +671,69 @@ const validatePinnedPermissions = (input: Checked & { readonly maybePinned: Opti
     }
     seen.add(permission);
   }
+};
+
+/** A type's permission capabilities, where it declares any: complete coverage of its permissions, each a non-empty list of non-blank strings. */
+const validatePermissionCapabilities = (
+  input: Checked & {
+    readonly maybeCapabilities: Option.Option<unknown>;
+    readonly permissions: ReadonlyArray<string>;
+  },
+): Option.Option<Readonly<Record<string, ReadonlyArray<string>>>> => {
+  const { label, problems, maybeCapabilities, permissions } = input;
+  const maybeRaw = Option.flatMap(maybeCapabilities, Option.fromUndefinedOr);
+  if (Option.isNone(maybeRaw)) return Option.none();
+  const raw = maybeRaw.value;
+  if (!Predicate.isObject(raw) || Array.isArray(raw)) {
+    problems.push(`${label}.permissionCapabilities must be a record mapping each permission to a non-empty array of strings`);
+    return Option.none();
+  }
+  const entries = Object.entries<unknown>(raw);
+  if (entries.length === 0) return Option.none();
+
+  const declaredPermissions = new Set(permissions);
+  const serialized: Record<string, ReadonlyArray<string>> = {};
+  let valid = true;
+
+  for (const [permission, rawItems] of entries) {
+    if (UNSAFE_PROPERTY_NAMES.has(permission)) {
+      problems.push(`${label}.permissionCapabilities.${permission} cannot be a reserved Object property name`);
+      valid = false;
+      continue;
+    }
+    if (!declaredPermissions.has(permission)) {
+      problems.push(`${label}.permissionCapabilities names ${JSON.stringify(permission)}, which is not in ${label}.permissions (${permissions.join(", ")})`);
+      valid = false;
+    }
+    if (!isUnknownList(rawItems) || rawItems.length === 0) {
+      problems.push(`${label}.permissionCapabilities.${permission} must be a non-empty array of non-blank strings`);
+      valid = false;
+      continue;
+    }
+    const items: Array<string> = [];
+    let itemsValid = true;
+    for (const item of rawItems) {
+      if (!isNonBlank(item)) {
+        problems.push(`${label}.permissionCapabilities.${permission} contains an empty or non-string capability`);
+        itemsValid = false;
+        valid = false;
+      } else {
+        items.push(item);
+      }
+    }
+    if (itemsValid && declaredPermissions.has(permission)) {
+      serialized[permission] = items;
+    }
+  }
+
+  for (const permission of permissions) {
+    if (!Record.has(raw, permission)) {
+      problems.push(`${label}.permissionCapabilities is missing an entry for declared permission "${permission}"`);
+      valid = false;
+    }
+  }
+
+  return valid ? Option.some(serialized) : Option.none();
 };
 
 /** The permissions each resource type has, by its name: what an operation's `idArguments` may ask for. */
@@ -1083,6 +1178,12 @@ const validateResourceType = (
   const permissions = validatePermissions({ label, problems, permissions: type.permissions });
   const maybeRequires = validateRequires({ label, problems, requires: type.requires, permissions });
   validatePinnedPermissions({ label, problems, maybePinned: Record.get(type, "pinnedPermissions"), permissions });
+  const maybePermissionCapabilities = validatePermissionCapabilities({
+    label,
+    problems,
+    maybeCapabilities: Record.get(type, "permissionCapabilities"),
+    permissions,
+  });
 
   const validateTypeSetup = (): Option.Option<SerializedSetup> => {
     const maybeRawSetupField = Record.get(type, "setup");
@@ -1125,6 +1226,7 @@ const validateResourceType = (
     label: type.label,
     description: type.description,
     permissions,
+    permissionCapabilities: maybePermissionCapabilities,
     requires,
     ...shapes,
     idParts: Option.map(maybeIdMetadata, ({ parts }) => parts.map(({ name }) => name)),

@@ -21,6 +21,7 @@ import {
   type EventPayloadOf,
   type OperationDefinition,
   type OperationExecution,
+  type PermissionCapabilities,
   type ProviderComponentApi,
   type ProviderDefinition,
   type ResourceEvent,
@@ -156,6 +157,64 @@ describe("provider DSL", () => {
     expect(Option.isNone(pinning.setup)).toBe(true);
     expect(objectStore.resourceTypes.bucket.pinnedPermissions).toEqual([]);
     expect(packageRegistry.resourceTypes.package.pinnedPermissions).toEqual([]);
+  });
+
+  test("permissionCapabilities defaults to {} when omitted and preserves declared capability lists alongside setup, events, and pinnedPermissions", () => {
+    expect(objectStore.resourceTypes.bucket.permissionCapabilities).toEqual({});
+    expect(packageRegistry.resourceTypes.package.permissionCapabilities).toEqual({});
+
+    const capabilities = {
+      publish: ["Create new packages", "Register initial GitHub Actions trusted publishers"],
+      administer: ["Update trusted publishers or visibility on existing packages", "Unpublish packages"],
+    };
+    const withCapabilities = defineResourceProvider({
+      kind: "package-registry",
+      resourceTypes: {
+        package: defineResourceType({
+          module: "packages",
+          label: "Packages",
+          description: "Packages on the registry",
+          spec: v.object({ name: v.string(), access: packageAccess }),
+          resource: packageResource,
+          changes: v.object({ access: v.optional(packageAccess) }),
+          parent: v.object({}),
+          id: packageName,
+          createdIn: { id: packageName, readId: ({ name }) => packageName.parseId(name), write: (spec, { id }) => ({ ...spec, name: id }) },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["publish", "administer"],
+          pinnedPermissions: ["administer"],
+          permissionCapabilities: capabilities,
+          requires: { create: "publish", get: "publish", list: "publish", update: "administer", remove: "administer" },
+          setup: {
+            ...SETUP_DEFAULTS,
+            requires: "publish",
+            resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+            returns: ensuredOf(packageResource),
+          },
+          operations: {},
+          events: {
+            "package.published": {
+              description: "A new package version was published",
+              payload: v.object({ version: v.string() }),
+            },
+          },
+        }),
+      },
+    });
+
+    expect(withCapabilities.resourceTypes.package.permissionCapabilities).toEqual(capabilities);
+    expect(withCapabilities.resourceTypes.package.pinnedPermissions).toEqual(["administer"]);
+    expect(Option.isSome(withCapabilities.resourceTypes.package.setup)).toBe(true);
+    expect(Object.keys(withCapabilities.resourceTypes.package.events)).toEqual(["package.published"]);
+
+    type IsAssignable<From, To> = [From] extends [To] ? true : false;
+    type Caps = PermissionCapabilities<"publish" | "administer">;
+    const _completeAccepted: IsAssignable<{ readonly publish: ReadonlyArray<string>; readonly administer: ReadonlyArray<string> }, Caps> = true;
+    const _partialRejected: IsAssignable<{ readonly publish: ReadonlyArray<string> }, Caps> = false;
+    const _nonArrayRejected: IsAssignable<{ readonly publish: string; readonly administer: ReadonlyArray<string> }, Caps> = false;
+    const _assignableToGeneric: IsAssignable<Caps, PermissionCapabilities> = true;
+    expect([_completeAccepted, _partialRejected, _nonArrayRejected, _assignableToGeneric]).toEqual([true, false, false, true]);
   });
 
   test("an operation acts on a resource and names no other id unless it says so", () => {

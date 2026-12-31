@@ -1650,3 +1650,226 @@ describe("typed resource event declarations", () => {
     );
   });
 });
+
+describe("permissionCapabilities", () => {
+  const packageId = segmentedId({
+    parts: [
+      { name: "organization", allowed: /^[a-z0-9-]+$/ },
+      { name: "name", allowed: /^[a-z0-9._-]+$/ },
+    ],
+    ignoresCase: false,
+    reach: "organization",
+  });
+
+  const packageSpec = v.object({ organization: v.string(), name: v.string() });
+  const packageResource = v.object({ id: v.string(), ...packageSpec.fields });
+
+  const basePackageType = defineResourceType({
+    module: "packages",
+    label: "Packages",
+    description: "Published packages",
+    spec: packageSpec,
+    resource: packageResource,
+    changes: v.object({}),
+    parent: v.object({}),
+    id: packageId,
+    createdIn: {
+      id: packageId,
+      readId: packageId.fromParts,
+      write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }),
+    },
+    listedIn: "everything",
+    idAfterChanges: () => "unchanged",
+    permissions: ["publish", "administer"],
+    requires: { create: "publish", get: "publish", list: "publish", update: "administer", remove: "administer" },
+    operations: {},
+  });
+
+  const withPackage = (change: Readonly<Record<string, unknown>>) => ({
+    kind: "package-registry",
+    resourceTypes: { package: { ...basePackageType, ...change } },
+  });
+
+  const validCapabilities = {
+    publish: ["Create new packages", "Register initial GitHub Actions trusted publishers"],
+    administer: ["Update trusted publishers or visibility on existing packages", "Unpublish packages"],
+  };
+
+  test("omits permissionCapabilities in published JSON when omitted, empty, or absent on legacy pre-0.16.0 providers", () => {
+    const omittedProvider = defineResourceProvider({ kind: "package-registry", resourceTypes: { package: basePackageType } });
+    const manifest = Result.getOrThrow(extract({ packageRegistry: omittedProvider }, "package-registry"));
+    const pkgType = Option.getOrThrow(Arr.head(manifest.resourceTypes));
+    expect(pkgType.permissionCapabilities).toEqual(Option.none());
+
+    const json = published(manifest);
+    expect(json.resourceTypes.map((type) => "permissionCapabilities" in type)).toEqual([false]);
+    expect(isDecodable(json)).toBe(true);
+
+    // Explicit empty `{}` stays backward-compatible and omits the field.
+    expect(extract({ packageRegistry: withPackage({ permissionCapabilities: {} }) }, "package-registry")).toEqual(Result.succeed(manifest));
+
+    // Legacy provider object lacking the `permissionCapabilities` property altogether validates identically.
+    const { permissionCapabilities: _omitted, ...legacyPackageType } = basePackageType;
+    expect(extract({ packageRegistry: { kind: "package-registry", resourceTypes: { package: legacyPackageType } } }, "package-registry")).toEqual(
+      Result.succeed(manifest),
+    );
+  });
+
+  test("serializes and round-trips valid permissionCapabilities covering every declared permission", () => {
+    const provider = defineResourceProvider({
+      kind: "package-registry",
+      resourceTypes: {
+        package: defineResourceType({
+          module: "packages",
+          label: "Packages",
+          description: "Published packages",
+          spec: packageSpec,
+          resource: packageResource,
+          changes: v.object({}),
+          parent: v.object({}),
+          id: packageId,
+          createdIn: {
+            id: packageId,
+            readId: packageId.fromParts,
+            write: (_s, { parts }) => ({ organization: parts.organization, name: parts.name }),
+          },
+          listedIn: "everything",
+          idAfterChanges: () => "unchanged",
+          permissions: ["publish", "administer"],
+          permissionCapabilities: validCapabilities,
+          requires: { create: "publish", get: "publish", list: "publish", update: "administer", remove: "administer" },
+          operations: {},
+        }),
+      },
+    });
+
+    const manifest = Result.getOrThrow(extract({ packageRegistry: provider }, "package-registry"));
+    const pkgType = Option.getOrThrow(Arr.head(manifest.resourceTypes));
+    expect(pkgType.permissionCapabilities).toEqual(Option.some(validCapabilities));
+
+    const json = published(manifest);
+    const jsonText = JSON.stringify(json);
+    expect(jsonText).toContain('"permissionCapabilities":{"publish":["Create new packages"');
+    expect(Schema.decodeUnknownSync(Schema.fromJsonString(ResourceProviderManifestSchema), { onExcessProperty: "error" })(jsonText)).toEqual(manifest);
+    expect(Schema.toJsonSchemaDocument(ResourceProviderManifestSchema).schema).toBeDefined();
+  });
+
+  test("rejects invalid permissionCapabilities in validateResourceProvider", () => {
+    const validate = (permissionCapabilities: unknown) => extract({ packageRegistry: withPackage({ permissionCapabilities }) }, "package-registry");
+    const P = "resourceTypes.package.permissionCapabilities";
+    const jsonNull: unknown = JSON.parse("null");
+
+    expect(validate([])).toEqual(Result.fail([`${P} must be a record mapping each permission to a non-empty array of strings`]));
+    expect(validate("publish")).toEqual(Result.fail([`${P} must be a record mapping each permission to a non-empty array of strings`]));
+    expect(validate(jsonNull)).toEqual(Result.fail([`${P} must be a record mapping each permission to a non-empty array of strings`]));
+
+    expect(validate({ ...validCapabilities, delete: ["Delete everything"] })).toEqual(
+      Result.fail([`${P} names "delete", which is not in resourceTypes.package.permissions (publish, administer)`]),
+    );
+
+    for (const unsafeKey of ["__proto__", "constructor", "prototype"]) {
+      const capabilities = Object.fromEntries([...Object.entries(validCapabilities), [unsafeKey, ["Escalated"]]]);
+      expect(validate(capabilities)).toEqual(Result.fail([`${P}.${unsafeKey} cannot be a reserved Object property name`]));
+    }
+
+    expect(validate({ publish: ["Create new packages"] })).toEqual(Result.fail([`${P} is missing an entry for declared permission "administer"`]));
+
+    expect(validate({ publish: [], administer: ["Unpublish packages"] })).toEqual(Result.fail([`${P}.publish must be a non-empty array of non-blank strings`]));
+
+    expect(validate({ publish: ["Create new packages", "   ", "", 42], administer: ["Unpublish packages"] })).toEqual(
+      Result.fail([
+        `${P}.publish contains an empty or non-string capability`,
+        `${P}.publish contains an empty or non-string capability`,
+        `${P}.publish contains an empty or non-string capability`,
+      ]),
+    );
+
+    expect(validate({ publish: "Create new packages", administer: ["Unpublish packages"] })).toEqual(
+      Result.fail([`${P}.publish must be a non-empty array of non-blank strings`]),
+    );
+  });
+
+  test("SerializedResourceTypeSchema validates permissionCapabilities directly on decode", () => {
+    const baseProvider = defineResourceProvider({ kind: "package-registry", resourceTypes: { package: basePackageType } });
+    const baseManifest = published(Result.getOrThrow(extract({ packageRegistry: baseProvider }, "package-registry")));
+    const baseTypeJson = Option.getOrThrow(Arr.head(baseManifest.resourceTypes));
+    const decode = (permissionCapabilities: unknown) =>
+      Result.isSuccess(Schema.decodeUnknownResult(SerializedResourceTypeSchema)({ ...baseTypeJson, permissionCapabilities }));
+
+    expect(decode(validCapabilities)).toBe(true);
+    expect(decode(JSON.parse("null"))).toBe(false);
+    expect(decode({})).toBe(false);
+    expect(decode({ publish: ["Create new packages"] })).toBe(false);
+    expect(decode({ ...validCapabilities, unknown: ["Extra"] })).toBe(false);
+    expect(decode(JSON.parse('{"publish":["Create"],"administer":["Unpublish"],"__proto__":["Hack"]}'))).toBe(false);
+    expect(decode({ ...validCapabilities, constructor: ["Hack"] })).toBe(false);
+    expect(decode({ ...validCapabilities, prototype: ["Hack"] })).toBe(false);
+    expect(decode({ publish: [], administer: ["Unpublish packages"] })).toBe(false);
+    expect(decode({ publish: [""], administer: ["Unpublish packages"] })).toBe(false);
+    expect(decode({ publish: ["   "], administer: ["Unpublish packages"] })).toBe(false);
+    expect(decode({ publish: "Create new packages", administer: ["Unpublish packages"] })).toBe(false);
+  });
+
+  test("detects permissionCapabilities conflicts across multi-export strict-superset variants and accepts matching ones", () => {
+    const scopeId = segmentedId({
+      parts: [{ name: "organization", allowed: /^[a-z0-9-]+$/ }],
+      ignoresCase: false,
+      reach: "organization",
+    });
+    const scopeType = defineResourceType({
+      module: "scopes",
+      label: "Scopes",
+      description: "Registry scopes",
+      spec: v.object({ organization: v.string() }),
+      resource: v.object({ id: v.string(), organization: v.string() }),
+      changes: v.object({}),
+      parent: v.object({}),
+      id: scopeId,
+      createdIn: { id: scopeId, readId: scopeId.fromParts, write: (_s, { parts }) => ({ organization: parts.organization }) },
+      listedIn: "everything",
+      idAfterChanges: () => "unchanged",
+      permissions: ["read"],
+      requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
+      operations: {},
+    });
+
+    const withCaps = (publishText: string) => ({
+      ...basePackageType,
+      permissionCapabilities: { publish: [publishText], administer: ["Unpublish packages"] },
+    });
+
+    const matching = Result.getOrThrow(
+      extract(
+        {
+          packageRegistry: defineResourceProvider({ kind: "package-registry", resourceTypes: { package: withCaps("Create new packages") } }),
+          packageRegistryFull: defineResourceProvider({
+            kind: "package-registry",
+            resourceTypes: { package: withCaps("Create new packages"), scope: scopeType },
+          }),
+        },
+        "package-registry",
+      ),
+    );
+    expect(matching.resourceTypes.map(({ permissionCapabilities }) => permissionCapabilities)).toEqual([
+      Option.some({ publish: ["Create new packages"], administer: ["Unpublish packages"] }),
+      Option.none(),
+    ]);
+
+    expect(
+      extract(
+        {
+          packageRegistry: defineResourceProvider({ kind: "package-registry", resourceTypes: { package: withCaps("Create new packages") } }),
+          packageRegistryFull: defineResourceProvider({
+            kind: "package-registry",
+            resourceTypes: { package: withCaps("Different description"), scope: scopeType },
+          }),
+        },
+        "package-registry",
+      ),
+    ).toEqual(
+      Result.fail([
+        'The main entry exports multiple ResourceProviderDefinition values, but resourceTypes.package in "packageRegistry" conflicts with superset export "packageRegistryFull"',
+      ]),
+    );
+  });
+});
