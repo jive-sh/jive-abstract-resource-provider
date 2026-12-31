@@ -128,7 +128,8 @@ export const cicd = {
     function* () {
       const rootDir = yield* packageRootDir;
       yield* buildPackageManifest(manifestCheckInput(rootDir), validateCopy(rootDir));
-      yield* pipe(runLibraryHook("build"), Effect.onError(() => Effect.ignore(writePackageSchema({ rootDir, schema: genPackageJsonSchema }))));
+      const restoreSchema = () => Effect.ignore(writePackageSchema({ rootDir, schema: genPackageJsonSchema }));
+      yield* pipe(runLibraryHook("build"), Effect.onError(restoreSchema));
       // jive-library cicd build rewrites package.schema.json with its library-only schema; restore this
       // abstract's full schema (including jive.provider and forbidding jive.resourceProvider) so editors see it.
       if (yield* writePackageSchema({ rootDir, schema: genPackageJsonSchema })) {

@@ -230,7 +230,7 @@ describe("audit", () => {
     const git = (args: ReadonlyArray<string>) => {
       const command = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args];
       const result = Bun.spawnSync(command, { cwd: provider });
-      if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+      if (!result.success) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
     };
     for (const path of [".gitignore", "src/index.ts"]) cpSync(join(packageRoot, "src/template", path), join(provider, path));
     const tsconfig = { compilerOptions: { module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true }, include: ["src"] };
