@@ -64,7 +64,7 @@ export type ResourceProviderPackageJson = Schema.Schema.Type<typeof ResourceProv
 
 /**
  * The schema `jive-resource-provider dev` and `jive-resource-provider cicd build` write to `package.schema.json`:
- * narrows `jive.library.daemons` and `jive.library.copy` to the package's actual files.
+ * narrows `jive.library.copy` to the package's actual files.
  */
 export const genPackageJsonSchema: PackageJsonSchemaGenerator = Effect.gen(function* () {
   const rootDir = yield* packageRootDir;

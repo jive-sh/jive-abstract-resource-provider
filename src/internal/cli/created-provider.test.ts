@@ -2,13 +2,24 @@ import { BunFileSystem } from "@effect/platform-bun";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Effect, Option, Record, pipe } from "effect";
 import { encodeTemplate, renderTemplate, type TemplateFile } from "jive-abstract-abstraction";
-import { CI_STEP_TIMINGS_ENV, CI_TELEMETRY_ACTIVE_ENV, CI_TELEMETRY_DISABLED_ENV, currentEnvironment } from "jive-abstract-library";
+import {
+  AUDIT_BASE_ENV,
+  AUDIT_FULL_ENV,
+  CI_STEP_TIMINGS_ENV,
+  CI_TELEMETRY_ACTIVE_ENV,
+  CI_TELEMETRY_DISABLED_ENV,
+  DELEGATED_AUDIT_ENV,
+  PACKAGE_SCHEMA_FILE,
+  currentEnvironment,
+  writePackageSchema,
+} from "jive-abstract-library";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import packageJson from "../../../package.json";
 import samplePackageJson from "../../template/package.json";
 import { BUILT_BASE_DIR, BUILT_ENTRY_PATH, BUILT_MANIFEST_PATH, inspectBuiltProvider, writeResourceProviderManifest } from "./inspect-provider";
+import { genPackageJsonSchema } from "./manifest";
 
 /** A provider `jive create resource provider` writes, audited by the real jive-abstract-library: what this package gives every provider. */
 
@@ -31,6 +42,9 @@ const ISOLATED_CI_ENV_VARS = new Set([
   "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
   CI_STEP_TIMINGS_ENV,
   CI_TELEMETRY_ACTIVE_ENV,
+  DELEGATED_AUDIT_ENV,
+  AUDIT_FULL_ENV,
+  AUDIT_BASE_ENV,
 ]);
 
 /** In a pipeline, an audit would look up this repository's runs to choose the tests of the package it is in. */
@@ -60,13 +74,20 @@ async function build() {
   });
   if (!success) throw new Error(logs.join("\n"));
   await Bun.write(join(provider, BUILT_MANIFEST_PATH), JSON.stringify({ name: packageName, version: samplePackageJson.version }));
-  await Effect.runPromise(
-    pipe(
-      inspectBuiltProvider({ rootDir: provider, packageName, maybeConfiguredKind: Option.none() }),
-      Effect.flatMap((manifest) => writeResourceProviderManifest({ rootDir: provider, manifest })),
-      Effect.provide(BunFileSystem.layer),
-    ),
-  );
+  const previousCwd = process.cwd();
+  process.chdir(provider);
+  try {
+    await Effect.runPromise(
+      pipe(
+        inspectBuiltProvider({ rootDir: provider, packageName, maybeConfiguredKind: Option.none() }),
+        Effect.flatMap((manifest) => writeResourceProviderManifest({ rootDir: provider, manifest })),
+        Effect.andThen(writePackageSchema({ rootDir: provider, schema: genPackageJsonSchema })),
+        Effect.provide(BunFileSystem.layer),
+      ),
+    );
+  } finally {
+    process.chdir(previousCwd);
+  }
 }
 
 beforeAll(async () => {
@@ -142,5 +163,15 @@ describe("the audit of a new provider", () => {
     await Bun.write(manifest, built);
     expect(exitCode).toBe(1);
     expect(output).toContain("does not match the built provider");
+  });
+
+  test("fails when package.schema.json is missing", async () => {
+    const schemaPath = join(provider, PACKAGE_SCHEMA_FILE);
+    const saved = await Bun.file(schemaPath).text();
+    rmSync(schemaPath);
+    const { exitCode, output } = await audit();
+    await Bun.write(schemaPath, saved);
+    expect(exitCode).toBe(1);
+    expect(output).toContain("package.schema.json is missing");
   });
 });

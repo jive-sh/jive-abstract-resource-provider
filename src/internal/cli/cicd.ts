@@ -1,12 +1,22 @@
 import { BunFileSystem } from "@effect/platform-bun";
-import { Effect, FileSystem, Formatter, Schema, pipe } from "effect";
+import { Effect, FileSystem, Option, pipe } from "effect";
 import {
+  AuditBuildTargetMode,
+  AuditPhaseTrigger,
+  BaseAuditMode,
+  PACKAGE_SCHEMA_FILE,
+  TEST_FILE,
+  buildPackageManifest,
+  defineAuditCommand,
   loadPackageJson,
+  loadPackageJsonIn,
   makeCicdCommandFactory,
   packageRootDir,
   resolveCopyEntries,
   runLibraryHook,
   withCiStepTiming,
+  writePackageSchema,
+  type AuditPhase,
   type LibraryHook,
 } from "jive-abstract-library";
 import { resolve } from "node:path";
@@ -14,13 +24,12 @@ import { name as PACKAGE_NAME } from "../../../package.json";
 import type { ResourceProviderManifest } from "../public/resource-provider-manifest";
 import {
   BUILT_BASE_DIR,
-  fsOp,
   inspectBuiltProvider,
   readPublishedResourceProviderManifest,
   verifyBuiltManifestMatches,
   writeResourceProviderManifest,
 } from "./inspect-provider";
-import { configuredKindOf, genPackageJsonSchema, ResourceProviderPackageJsonSchema } from "./manifest";
+import { configuredKindOf, genPackageJsonSchema, ResourceProviderPackageJsonSchema, type ResourceProviderPackageJson } from "./manifest";
 
 /**
  * The CI/CD hooks of `jive-abstract-resource-provider`. A resource provider is a library with a contract, so each hook
@@ -28,14 +37,14 @@ import { configuredKindOf, genPackageJsonSchema, ResourceProviderPackageJsonSche
  * provider itself installs, so every provider is checked by the same rules. This package adds:
  * - `build-plan` checks package.json against the resource provider schema first, then delegates to `jive-library cicd build-plan`.
  * - `get-config` remains as a transitional legacy fallback for unmigrated resource providers using `jive.cicd`.
- * - `build` validates the built provider contract, writes `jive.resourceProvider` into `dist/base/package.json`, and
- *   refreshes `package.schema.json`.
- * - `audit` validates the built provider contract again, and that `jive.resourceProvider` is what it says.
+ * - `build` validates package.json and writes `package.schema.json`, runs `jive-library cicd build`, restores the
+ *   resource-provider `package.schema.json`, validates the built provider contract, and writes `jive.resourceProvider`
+ *   into `dist/base/package.json`.
+ * - `audit` inherits `defineAuditCommand` (validating `package.json` and `package.schema.json`, delegating core library
+ *   checks with `--all` / `JIVE_AUDIT_FULL` forwarding, and running the scoped `validate-provider` phase).
  * - `deploy-plan` checks package.json against the resource provider schema first, then delegates to `jive-library cicd deploy-plan`.
  * - `deploy` refuses a build without `jive.resourceProvider`.
  */
-
-const PACKAGE_SCHEMA_FILE = "package.schema.json";
 
 const { makeCicdCommand } = makeCicdCommandFactory(BunFileSystem.layer, { abstraction: PACKAGE_NAME });
 
@@ -43,28 +52,45 @@ function* loadManifest() {
   return yield* loadPackageJson(ResourceProviderPackageJsonSchema);
 }
 
-/** Writes the resource-provider JSON Schema to `package.schema.json` for editor validation. */
-function* writePackageSchema(rootDir: string): Effect.fn.Return<void, string, FileSystem.FileSystem> {
-  const fs = yield* FileSystem.FileSystem;
-  const document = Schema.toJsonSchemaDocument(yield* genPackageJsonSchema);
-  yield* fsOp(fs.writeFileString(resolve(rootDir, PACKAGE_SCHEMA_FILE), `${Formatter.formatJson(document, { space: 2 })}\n`));
+function manifestCheckInput(rootDir: string) {
+  return {
+    rootDir,
+    schema: ResourceProviderPackageJsonSchema,
+    maybeJsonSchema: Option.some(genPackageJsonSchema),
+  };
+}
+
+function validateCopy(rootDir: string) {
+  return (manifest: ResourceProviderPackageJson) => Effect.asVoid(resolveCopyEntries({ rootDir, copy: manifest.jive.library.copy, extraReservedPaths: [] }));
 }
 
 /** Validates the provider the build left in `dist/base`, and answers with its manifest. */
 function* inspectBuild(rootDir: string): Effect.fn.Return<ResourceProviderManifest, string, FileSystem.FileSystem> {
-  const manifest = yield* loadManifest();
+  const manifest = yield* loadPackageJsonIn({ rootDir, schema: ResourceProviderPackageJsonSchema });
   return yield* inspectBuiltProvider({ rootDir, packageName: manifest.name, maybeConfiguredKind: configuredKindOf(manifest) });
 }
 
 const describe = ({ kind, exportName, resourceTypes }: ResourceProviderManifest): string =>
   `"${kind}" (export "${exportName}", ${resourceTypes.length} resource type(s))`;
 
-function* validateBuiltStep(): Effect.fn.Return<void, string, FileSystem.FileSystem> {
-  const rootDir = yield* packageRootDir;
+function* validateBuiltAt(rootDir: string): Effect.fn.Return<void, string, FileSystem.FileSystem> {
   const extracted = yield* inspectBuild(rootDir);
   yield* verifyBuiltManifestMatches({ rootDir, expected: extracted });
   yield* Effect.logInfo(`Validated resource provider ${describe(extracted)}`);
 }
+
+function* validateBuiltStep(): Effect.fn.Return<void, string, FileSystem.FileSystem> {
+  yield* validateBuiltAt(yield* packageRootDir);
+}
+
+const validateBuiltProviderPhase: AuditPhase<FileSystem.FileSystem> = {
+  id: "validate-provider",
+  timingStep: "audit:validate-provider",
+  trigger: AuditPhaseTrigger.OnAffectedFiles({
+    match: (path) => path === "package.json" || (path.startsWith("src/") && !TEST_FILE.test(path)),
+  }),
+  run: ({ context }) => Effect.gen(() => validateBuiltAt(context.rootDir)),
+};
 
 export const validateCommand = makeCicdCommand(
   "validate",
@@ -98,12 +124,16 @@ export const cicd = {
   ),
   build: makeCicdCommand(
     "build",
-    "build the resource provider library, validate its provider contract, and write jive.resourceProvider into dist/base/package.json",
+    "validate package.json, build the resource provider library, validate its provider contract, write jive.resourceProvider into dist/base/package.json, and write package.schema.json",
     function* () {
       const rootDir = yield* packageRootDir;
-      const manifest = yield* loadManifest();
-      yield* resolveCopyEntries({ rootDir, copy: manifest.jive.library.copy, extraReservedPaths: [] });
-      yield* runLibraryHook("build");
+      yield* buildPackageManifest(manifestCheckInput(rootDir), validateCopy(rootDir));
+      yield* pipe(runLibraryHook("build"), Effect.onError(() => Effect.ignore(writePackageSchema({ rootDir, schema: genPackageJsonSchema }))));
+      // jive-library cicd build rewrites package.schema.json with its library-only schema; restore this
+      // abstract's full schema (including jive.provider and forbidding jive.resourceProvider) so editors see it.
+      if (yield* writePackageSchema({ rootDir, schema: genPackageJsonSchema })) {
+        yield* Effect.logInfo(`Updated ${PACKAGE_SCHEMA_FILE}`);
+      }
 
       const fs = yield* FileSystem.FileSystem;
       yield* withCiStepTiming(
@@ -114,21 +144,31 @@ export const cicd = {
             Effect.onError(() => Effect.ignore(fs.remove(resolve(rootDir, BUILT_BASE_DIR), { recursive: true, force: true }))),
           );
           yield* writeResourceProviderManifest({ rootDir, manifest: extracted });
-          yield* writePackageSchema(rootDir);
           yield* Effect.logInfo(`Wrote jive.resourceProvider for ${describe(extracted)} into dist/base/package.json`);
         }),
       );
     },
   ),
-  audit: makeCicdCommand(
-    "audit",
-    "type-check, test, lint and format-check the package's own code, then validate the built resource provider contract and jive.resourceProvider metadata",
-    function* () {
-      yield* loadManifest();
-      yield* runLibraryHook("audit");
-      yield* withCiStepTiming("audit:validate-provider", Effect.gen(validateBuiltStep));
-    },
-  ),
+  audit: defineAuditCommand({
+    abstraction: PACKAGE_NAME,
+    description:
+      "validate package.json and package.schema.json, type-check, run affected tests, lint and format-check the package's own code, then validate the built resource provider contract and jive.resourceProvider metadata",
+    layer: BunFileSystem.layer,
+    maybeManifest: Option.some({
+      schema: ResourceProviderPackageJsonSchema,
+      maybeJsonSchema: Option.some(genPackageJsonSchema),
+      validate: (manifest: ResourceProviderPackageJson) =>
+        Effect.gen(function* () {
+          const rootDir = yield* packageRootDir;
+          yield* resolveCopyEntries({ rootDir, copy: manifest.jive.library.copy, extraReservedPaths: [] });
+        }),
+    }),
+    globalInputMatchers: [],
+    lintExtensions: [],
+    phases: [validateBuiltProviderPhase],
+    buildTargetMode: AuditBuildTargetMode.LibraryDefault(),
+    baseAuditMode: BaseAuditMode.DelegateToLibraryCli(),
+  }),
   "deploy-plan": makeCicdCommand(
     "deploy-plan",
     "validate package.json as a resource provider, then print the unified deploy plan (or legacy per-environment deploy decision when JIVE_DEPLOY_ENVIRONMENT is set), as jive-abstract-library decides it",

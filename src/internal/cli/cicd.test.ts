@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { Formatter, Record, Schema } from "effect";
+import { Formatter, Option, Record, Schema } from "effect";
 import { BuildPlan, CI_TELEMETRY_DISABLED_ENV, currentEnvironment, DeployPlan, UnifiedDeployPlan } from "jive-abstract-library";
-import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import samplePackageJson from "../../template/package.json";
@@ -52,7 +52,8 @@ beforeAll(async () => {
   await writeScript(
     join(library, "bin", "jive-library"),
     `echo "jive-library $*"
-if [ "$2" = build ]; then mkdir -p dist/base/dist && cp "$STAND_IN_ENTRY" dist/base/dist/index.js && cp ${join(library, "built.json")} dist/base/package.json; fi
+if [ -n "$JIVE_AUDIT_FULL" ]; then echo "JIVE_AUDIT_FULL=$JIVE_AUDIT_FULL" >&2; fi
+if [ "$2" = build ]; then mkdir -p dist/base/dist && cp "$STAND_IN_ENTRY" dist/base/dist/index.js && cp ${join(library, "built.json")} dist/base/package.json && echo '{"$schema":"http://json-schema.org/draft-07/schema#","libraryOnly":true}' > package.schema.json; fi
 exit "$STAND_IN_EXIT_CODE"
 `,
   );
@@ -69,7 +70,7 @@ const DEFAULTS = { cli: withLibrary, libraryExitCode: 0, entry: entries.sample }
 async function run(command: ReadonlyArray<string>, { cli, libraryExitCode, entry }: typeof DEFAULTS) {
   const child = Bun.spawn([process.execPath, cli, ...command], {
     cwd: provider,
-    env: { PATH: `${onPath}:/usr/bin:/bin`, HOME: scratch, STAND_IN_EXIT_CODE: String(libraryExitCode), STAND_IN_ENTRY: entry },
+    env: { PATH: `${onPath}:/usr/local/bin:/usr/bin:/bin`, HOME: scratch, STAND_IN_EXIT_CODE: String(libraryExitCode), STAND_IN_ENTRY: entry },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -95,7 +96,7 @@ describe("a hook jive-abstract-library runs", () => {
   });
 
   test("fails, saying what is missing, when jive-abstract-library is not installed, whatever PATH holds", async () => {
-    const { exitCode, stdout, stderr } = await run(["cicd", "audit"], { ...DEFAULTS, cli: withoutLibrary });
+    const { exitCode, stdout, stderr } = await run(["cicd", "deploy-plan"], { ...DEFAULTS, cli: withoutLibrary });
     expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
     expect(stderr).toStartWith("✗ jive-abstract-library is not installed for ");
   });
@@ -122,7 +123,23 @@ describe("build", () => {
       jive: { ...BUILT.jive, resourceProvider: { kind: "example-provider", resourceTypes: [{ name: "item", idParts: ["account", "name"], operations: [] }] } },
     });
     expect(readBuilt()).toBe(`${Formatter.formatJson(built, { space: 2 })}\n`);
-    expect(readFileSync(join(provider, "package.schema.json"), "utf8")).toStartWith('{\n  "dialect": "draft-2020-12",\n');
+    const schemaText = readFileSync(join(provider, "package.schema.json"), "utf8");
+    expect(schemaText).toStartWith('{\n  "$schema": "http://json-schema.org/draft-07/schema#",\n');
+    const parsedSchema = Schema.decodeUnknownSync(
+      Schema.fromJsonString(
+        Schema.Struct({
+          $schema: Schema.String,
+          additionalProperties: Schema.Boolean,
+          properties: Schema.Record(Schema.String, Schema.Unknown),
+        }),
+      ),
+    )(schemaText);
+    expect(parsedSchema.$schema).toBe("http://json-schema.org/draft-07/schema#");
+    expect(parsedSchema.additionalProperties).toBe(true);
+    expect(Record.get(parsedSchema.properties, "files")).toEqual(Option.some(false));
+    expect(Record.get(parsedSchema.properties, "exports")).toEqual(Option.some(false));
+    expect(Record.get(parsedSchema.properties, "repository")).toEqual(Option.some(false));
+    expect(schemaText).toContain('"provider"');
   });
 
   test("removes what was built when the provider breaks its contract, so that nothing can publish it", async () => {
@@ -172,6 +189,74 @@ describe("audit", () => {
     expect(exitCode).toBe(1);
     expect(stderr).toContain("dist/base/package.json's jive.resourceProvider does not match the built provider in dist/base/dist/index.js");
   });
+
+  test("fails when package.schema.json is missing", async () => {
+    rmSync(join(provider, "package.schema.json"));
+    const { exitCode, stdout, stderr } = await run(["cicd", "audit"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(stderr).toContain("package.schema.json is missing");
+    expect(stderr).toContain("Run `bun run jive:cicd:build` or `bun run dev`");
+  });
+
+  test("fails when package.schema.json is out of date", async () => {
+    writeFileSync(join(provider, "package.schema.json"), '{"$schema":"http://json-schema.org/draft-07/schema#"}\n');
+    const { exitCode, stdout, stderr } = await run(["cicd", "audit"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(stderr).toContain("package.schema.json is out of date");
+    expect(stderr).toContain("bun run jive:cicd:build");
+  });
+
+  test("fails when package.json omits $schema or sets it to another path", async () => {
+    await Bun.write(join(provider, "package.json"), JSON.stringify({ ...samplePackageJson, $schema: "./other.schema.json" }));
+    const wrongRef = await run(["cicd", "audit"], DEFAULTS);
+    expect({ exitCode: wrongRef.exitCode, stdout: wrongRef.stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(wrongRef.stderr).toContain('package.json must declare "$schema": "./package.schema.json"');
+
+    const manifestObj = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(samplePackageJson);
+    await Bun.write(join(provider, "package.json"), JSON.stringify(Record.remove(manifestObj, "$schema")));
+    const missingRef = await run(["cicd", "audit"], DEFAULTS);
+    expect({ exitCode: missingRef.exitCode, stdout: missingRef.stdout }).toEqual({ exitCode: 1, stdout: "" });
+    expect(missingRef.stderr).toContain("package.json does not match the abstract's schema:");
+    expect(missingRef.stderr).toContain("$schema");
+  });
+
+  test("forwards --all as JIVE_AUDIT_FULL=1 to the delegated jive-library audit hook", async () => {
+    const { exitCode, stdout, stderr } = await run(["cicd", "audit", "--all"], DEFAULTS);
+    expect({ exitCode, stdout }).toEqual({ exitCode: 0, stdout: "jive-library cicd audit\n" });
+    expect(stderr).toContain("JIVE_AUDIT_FULL=1");
+  });
+
+  test("skips validate-provider phase when only README.md changed against origin/main, and runs it on --all or src/ edits", async () => {
+    const git = (args: ReadonlyArray<string>) => {
+      const command = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args];
+      const result = Bun.spawnSync(command, { cwd: provider });
+      if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+    };
+    for (const path of [".gitignore", "src/index.ts"]) cpSync(join(packageRoot, "src/template", path), join(provider, path));
+    const tsconfig = { compilerOptions: { module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true }, include: ["src"] };
+    writeFileSync(join(provider, "tsconfig.json"), `${JSON.stringify(tsconfig)}\n`);
+    expect((await run(["cicd", "build"], DEFAULTS)).exitCode).toBe(0);
+    git(["init", "--quiet", "-b", "main"]);
+    git(["add", "."]);
+    git(["commit", "--quiet", "-m", "initial"]);
+    git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    writeFileSync(join(provider, "README.md"), `${readFileSync(join(provider, "README.md"), "utf8")}\n`);
+    const skipped = await run(["cicd", "audit"], DEFAULTS);
+    expect({ exitCode: skipped.exitCode, stdout: skipped.stdout }).toEqual({ exitCode: 0, stdout: "jive-library cicd audit\n" });
+    expect(skipped.stderr).toContain('Skipping audit phase "validate-provider": no matching affected files');
+    expect(skipped.stderr).not.toContain("Validated resource provider");
+
+    const forced = await run(["cicd", "audit", "--all"], DEFAULTS);
+    expect({ exitCode: forced.exitCode, stdout: forced.stdout }).toEqual({ exitCode: 0, stdout: "jive-library cicd audit\n" });
+    expect(forced.stderr).toContain('Validated resource provider "example-provider"');
+    expect(forced.stderr).toContain("JIVE_AUDIT_FULL=1");
+
+    writeFileSync(join(provider, "src/index.ts"), `${readFileSync(join(provider, "src/index.ts"), "utf8")}// touched\n`);
+    const scoped = await run(["cicd", "audit"], DEFAULTS);
+    expect({ exitCode: scoped.exitCode, stdout: scoped.stdout }).toEqual({ exitCode: 0, stdout: "jive-library cicd audit\n" });
+    expect(scoped.stderr).toContain('Validated resource provider "example-provider"');
+  });
 });
 
 describe("deploy", () => {
@@ -199,8 +284,11 @@ describe("deploy", () => {
   });
 });
 
-test("dev writes package.schema.json, and says what it watches", async () => {
+test("dev writes package.schema.json matching cicd build byte-for-byte, and says what it watches", async () => {
+  expect((await run(["cicd", "build"], DEFAULTS)).exitCode).toBe(0);
   const schema = join(provider, "package.schema.json");
+  const builtSchema = readFileSync(schema, "utf8");
+  rmSync(schema);
   const dev = Bun.spawn([process.execPath, withLibrary, "dev"], {
     cwd: provider,
     env: { PATH: "/usr/bin:/bin", HOME: scratch },
@@ -211,8 +299,11 @@ test("dev writes package.schema.json, and says what it watches", async () => {
     while (!existsSync(schema)) await Bun.sleep(50);
   } finally {
     dev.kill();
+    await dev.exited;
   }
+  expect(readFileSync(schema, "utf8")).toBe(builtSchema);
   expect(await new Response(dev.stderr).text()).toContain(`Watching ${provider} (src, package.json)`);
+  expect((await run(["cicd", "audit"], DEFAULTS)).exitCode).toBe(0);
 });
 
 describe("plan-mode hooks and legacy fallbacks against the real jive-abstract-library", () => {
@@ -220,7 +311,14 @@ describe("plan-mode hooks and legacy fallbacks against the real jive-abstract-li
   const decodeUnifiedDeployPlan = Schema.decodeUnknownSync(Schema.fromJsonString(UnifiedDeployPlan), { onExcessProperty: "error" });
   const decodeLegacyDeployPlan = Schema.decodeUnknownSync(Schema.fromJsonString(DeployPlan), { onExcessProperty: "error" });
 
-  const STRIPPED_ENV = new Set(["JIVE_DEPLOY_ENVIRONMENT", "JIVE_PIPELINE_CONTEXT", "JIVE_BUILD_TARGET"]);
+  const STRIPPED_ENV = new Set([
+    "JIVE_DEPLOY_ENVIRONMENT",
+    "JIVE_PIPELINE_CONTEXT",
+    "JIVE_BUILD_TARGET",
+    "JIVE_DELEGATED_AUDIT",
+    "JIVE_AUDIT_FULL",
+    "JIVE_AUDIT_BASE",
+  ]);
 
   async function runSourceHook(hook: string, extraEnv: Record<string, string>) {
     const baseEnv = Record.filter(currentEnvironment(), (_, name) => !STRIPPED_ENV.has(name));
@@ -262,7 +360,6 @@ describe("plan-mode hooks and legacy fallbacks against the real jive-abstract-li
     expect(plan).toEqual({
       tasks: [{ id: "base", runsOn: "ubuntu-latest", requiredSecrets: [] }],
       ordering: "parallel",
-      assemble: { runsOn: "ubuntu-latest", requiredSecrets: [] },
     });
   });
 

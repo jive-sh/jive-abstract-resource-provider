@@ -13,7 +13,9 @@ bun run jive:cicd:build
 bun run jive:cicd:audit
 ```
 
-`jive-resource-provider cicd build` compiles the package, validates the exported provider contract, and writes the
-serialized `jive.resourceProvider` metadata into `dist/base/package.json`. The audit type-checks, tests, lints and
-format-checks the code, then checks that what was built is still what the contract says
-([what it needs](https://github.com/jive-sh/jive-abstract-resource-provider#what-the-audit-needs)).
+`jive-resource-provider cicd build` validates `package.json`, compiles the package, validates the exported provider
+contract, writes the serialized `jive.resourceProvider` metadata into `dist/base/package.json`, and writes
+`package.schema.json` (matching `bun run dev`). The audit validates `package.json` and `package.schema.json`,
+type-checks, runs affected tests, lints and format-checks the code, and validates the built provider contract
+(pass `--all` or set `JIVE_AUDIT_FULL=1` for a full audit;
+[what it needs](https://github.com/jive-sh/jive-abstract-resource-provider#what-the-audit-needs)).

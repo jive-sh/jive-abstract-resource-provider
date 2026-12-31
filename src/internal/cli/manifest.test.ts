@@ -87,5 +87,6 @@ describe("ResourceProviderPackageJsonSchema", () => {
     expect(messageFor({ ...samplePackageJson, name: "jive-abstract-resource-provider-example" })).toEqual(
       Option.some(expect.stringContaining('resource provider package "jive-abstract-resource-provider-example" must be named "jive-resource-provider-<kind>"')),
     );
+    expect(Result.isFailure(decode({ ...samplePackageJson, $schema: "./other.schema.json" }))).toBe(true);
   });
 });
