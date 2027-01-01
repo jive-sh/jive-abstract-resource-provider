@@ -1,6 +1,7 @@
 import type { DefaultFunctionArgs, FunctionReference } from "convex/server";
 import { v, type GenericValidator, type Infer, type ObjectType, type PropertyValidators } from "convex/values";
 import { Option, Predicate, Record } from "effect";
+import type { JSON_ONLY_INPUT, KebabCase, LEGACY_INFERENCE, StrictCamelCase } from "./cli-names";
 import type { IdFormat, ParsedId } from "./ids";
 import {
   resourceRefOf,
@@ -256,8 +257,54 @@ export interface ResourceProviderDefinition {
 /** Alias of {@link ResourceProviderDefinition} for ergonomic compatibility with connectors. */
 export type ProviderDefinition = ResourceProviderDefinition;
 
+type InvalidNames<Names extends PropertyKey> = Exclude<Names, Exclude<StrictCamelCase<Names & string>, "constructor" | "prototype">>;
+
+type CheckedInputs<
+  Spec extends Shape,
+  Changes extends Shape,
+  Parent extends Shape,
+  Operations extends Readonly<Record<string, OperationDefinition>>,
+> = {
+  readonly spec: { readonly fields: Record<InvalidNames<keyof Spec["fields"]>, never> };
+  readonly changes: { readonly fields: Record<InvalidNames<keyof Changes["fields"]>, never> };
+  readonly parent: { readonly fields: Record<InvalidNames<keyof Parent["fields"]>, never> };
+  readonly operations: {
+    readonly [Name in keyof Operations]: Name extends InvalidNames<keyof Operations>
+      ? never
+      : { readonly args: Record<InvalidNames<keyof Operations[Name]["args"]>, never> };
+  };
+};
+
+type CheckedSetup<Setup extends SetupDefinition> = {
+  readonly args: Record<InvalidNames<keyof Setup["args"]>, never>;
+  readonly resourceArguments: ReadonlyArray<{ readonly argument: StrictCamelCase<Setup["resourceArguments"][number]["argument"]> }>;
+};
+
+type CheckedResource<Type extends ResourceTypeDefinition> = CheckedInputs<Type["spec"], Type["changes"], Type["parent"], Type["operations"]> & {
+  readonly setup: Option.Option<CheckedSetup<SetupOf<Type>>>;
+  readonly cli?: never;
+  readonly cliName?: never;
+};
+
+type LegacyResource<Kind extends string> = Kind extends typeof LEGACY_INFERENCE.kind ? typeof LEGACY_INFERENCE.name : never;
+
+type InvalidResources<Definition extends ResourceProviderDefinition> = Exclude<
+  InvalidNames<keyof Definition["resourceTypes"]>,
+  LegacyResource<Definition["kind"]>
+>;
+
+type CheckedProvider<Definition extends ResourceProviderDefinition> = {
+  readonly resourceTypes: {
+    readonly [Name in keyof Definition["resourceTypes"]]: Name extends InvalidResources<Definition>
+      ? never
+      : CheckedResource<Definition["resourceTypes"][Name]>;
+  };
+};
+
 /** Declares a resource provider, keeping the exact validators so the contract types come out of them. */
-export const defineResourceProvider = <const Definition extends ResourceProviderDefinition>(definition: Definition): Definition => definition;
+export const defineResourceProvider = <const Definition extends ResourceProviderDefinition>(
+  definition: Definition & CheckedProvider<NoInfer<Definition>>,
+): Definition => definition;
 
 /** Alias of {@link defineResourceProvider}. */
 export const defineProvider = defineResourceProvider;
@@ -278,7 +325,8 @@ type ResourceTypeInput<
   "setup" | "pinnedPermissions" | "permissionCapabilities" | "events"
 > & {
   readonly module: Module;
-} & PinnedPermissionsInput<Permission> &
+} & NoInfer<CheckedInputs<Spec, Changes, Parent, Operations>> &
+  PinnedPermissionsInput<Permission> &
   PermissionCapabilitiesInput<Permission>;
 
 /** A type's pinned permissions as `defineResourceType` takes them: a type that names none pins none. */
@@ -308,7 +356,7 @@ export function defineResourceType<
   const Events extends Readonly<Record<string, EventDefinition>>,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
-    readonly setup: Setup;
+    readonly setup: Setup & NoInfer<CheckedSetup<Setup>>;
     readonly events: Events;
   },
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup, Events> & {
@@ -328,7 +376,7 @@ export function defineResourceType<
   const Setup extends SetupDefinition<Permission>,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
-    readonly setup: Setup;
+    readonly setup: Setup & NoInfer<CheckedSetup<Setup>>;
   },
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup, NoEvents> & {
   readonly module: Module;
@@ -347,6 +395,7 @@ export function defineResourceType<
   const Events extends Readonly<Record<string, EventDefinition>>,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
+    readonly setup?: never;
     readonly events: Events;
   },
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, Events> & {
@@ -364,7 +413,9 @@ export function defineResourceType<
   ListedInParts extends string,
   const Module extends string,
 >(
-  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module>,
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
+    readonly setup?: never;
+  },
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, NoEvents> & {
   readonly module: Module;
 };
@@ -494,6 +545,40 @@ type Caller = Infer<typeof caller>;
 type WireArgs<T> = { -readonly [Field in keyof T]: T[Field] };
 
 type SetupOf<Type extends ResourceTypeDefinition> = Type["setup"] extends Option.Option<infer Setup extends SetupDefinition> ? Setup : never;
+
+type ActionArguments<Type extends ResourceTypeDefinition> = {
+  create: keyof Type["spec"]["fields"];
+  get: "id";
+  list: keyof Type["parent"]["fields"];
+  update: "id" | keyof Type["changes"]["fields"];
+  remove: "id";
+} & {
+  [Name in keyof Type["operations"]]: "id" | keyof Type["operations"][Name]["args"];
+} & ([SetupOf<Type>] extends [never] ? Record<never, never> : { setup: "id" | keyof SetupArgs<SetupOf<Type>> });
+
+type FlagNames<
+  Provider extends ResourceProviderDefinition,
+  Resource extends keyof Provider["resourceTypes"] & string,
+  Action extends keyof ActionArguments<Provider["resourceTypes"][Resource]> & string,
+> = Exclude<
+  ActionArguments<Provider["resourceTypes"][Resource]>[Action] & string,
+  { kind: Provider["kind"]; resource: Resource; action: Action } extends Omit<typeof JSON_ONLY_INPUT, "argument"> ? typeof JSON_ONLY_INPUT.argument : never
+>;
+
+/** The CLI spellings published for each canonical resource, action and flag of a particular provider. */
+export type CliNamesOf<Provider extends ResourceProviderDefinition> = {
+  readonly [Resource in keyof Provider["resourceTypes"] & string]: {
+    readonly name: KebabCase<Resource>;
+    readonly actions: {
+      readonly [Action in keyof ActionArguments<Provider["resourceTypes"][Resource]> & string]: {
+        readonly name: KebabCase<Action>;
+        readonly args: {
+          readonly [Arg in FlagNames<Provider, Resource, Action>]: KebabCase<Arg>;
+        };
+      };
+    };
+  };
+};
 
 type ResourceCrudApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = {
   create: Action<Name, { connection: Connection; caller: Caller; spec: Infer<Type["spec"]> }, Infer<ReturnType<typeof ensuredOf<Type["resource"]>>>>;

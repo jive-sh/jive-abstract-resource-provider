@@ -591,7 +591,7 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
 
   test("publishes the exact hyphenated resource key in declarations, setup and operation references", () => {
     const resourceType = "generative-inference";
-    const resourceArguments = [{ argument: "model", provider: "agentic", resourceType, optional: false }];
+    const resourceArguments = [{ argument: "model", provider: "agentic", resourceType, optional: false }] as const;
     const idArguments = [{ argument: "model", resourceType, permission: "read" }];
     const agentic = defineResourceProvider({
       kind: "agentic",
@@ -609,7 +609,7 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     const manifest = Result.getOrThrow(extract({ agentic }, "agentic"));
     const json = published(manifest);
     expect(json.resourceTypes).toMatchObject([
-      { name: "generative-inference", module: "inference" },
+      { name: "generative-inference", module: "inference", cli: { name: "generative-inference" } },
       { name: "monitor", setup: { resourceArguments }, operations: [{ name: "inspect", idArguments }] },
     ]);
     expect(Schema.decodeUnknownSync(Schema.fromJsonString(ResourceProviderManifestSchema))(JSON.stringify(json))).toEqual(manifest);
@@ -646,7 +646,9 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     expect(Result.isSuccess(Schema.decodeUnknownResult(SerializedResourceArgumentSchema)({ ...reference, provider: "observability", optional: false }))).toBe(
       valid,
     );
-    expect(Result.isSuccess(extract({ observability: { ...provider, resourceTypes: Object.fromEntries([[name, project]]) } }))).toBe(valid);
+    // Previously published keys and references remain readable even when a new declaration would be invalid.
+    const validDeclaration = ["package", "class", "default", "import"].includes(name);
+    expect(Result.isSuccess(extract({ observability: { ...provider, resourceTypes: Object.fromEntries([[name, project]]) } }))).toBe(validDeclaration);
   });
 
   test("rejects a reserved keyword as the export's name", () => {
@@ -660,7 +662,10 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
   test("ResourceProviderManifestSchema reads what is published, and refuses reserved keywords in it", () => {
     const json = published(Result.getOrThrow(extract({ observability: provider })));
     const operation = { name: "ping", requires: "read", idArguments: [], args: {}, returns: { type: "null" } };
-    const withTypes = (change: Readonly<Record<string, unknown>>) => ({ ...json, resourceTypes: json.resourceTypes.map((type) => ({ ...type, ...change })) });
+    const withTypes = (change: Readonly<Record<string, unknown>>) => ({
+      ...json,
+      resourceTypes: json.resourceTypes.map(({ cli: _cli, ...type }) => ({ ...type, ...change })),
+    });
     expect(isDecodable(json)).toBe(true);
     expect(isDecodable({ ...json, exportName: "package" })).toBe(false);
     expect(isDecodable(withTypes({ module: "package" }))).toBe(false);
@@ -853,7 +858,7 @@ describe("extractResourceProviderManifest multi-export strict-superset resolutio
       setup: Option.some({
         ...SETUP_DEFAULTS,
         requires: "write" as const,
-        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+        resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }] as const,
         args: { environment: environmentOptional ? v.optional(v.string()) : v.string() },
         returns: v.object({ status: v.literal("ready") }),
       }),
@@ -939,7 +944,7 @@ describe("cross-resource setup contracts", () => {
       resourceArguments: [
         { argument: "repository", provider: "git-host", resourceType: "repository", optional: false },
         { argument: "fallbackPackage", provider: "package-registry", resourceType: "package", optional: true },
-      ],
+      ] as const,
       args: {
         access: v.optional(v.union(v.literal("public"), v.literal("restricted"))),
         workflowFile: v.optional(v.string()),

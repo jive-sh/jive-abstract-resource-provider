@@ -1,0 +1,64 @@
+{
+  "kind": "workpool",
+  "exportName": "workpool",
+  "resourceTypes": [
+    {
+      "name": "task",
+      "cli": {
+        "name": "task",
+        "actions": {
+          "create": { "name": "create", "args": { "pool": "pool", "taskId": "task-id", "step": "step", "flowId": "flow-id" } },
+          "get": { "name": "get", "args": { "id": "id" } },
+          "list": { "name": "list", "args": {} },
+          "update": { "name": "update", "args": { "id": "id" } },
+          "remove": { "name": "remove", "args": { "id": "id" } },
+          "enqueue": { "name": "enqueue", "args": { "id": "id", "spec": "spec" } }
+        }
+      },
+      "module": "tasks",
+      "label": "Tasks",
+      "description": "Queued workflow tasks",
+      "permissions": ["read", "write"],
+      "requires": { "create": "write", "get": "read", "list": "read", "update": "write", "remove": "write" },
+      "spec": {
+        "type": "object",
+        "value": {
+          "pool": { "fieldType": { "type": "string" }, "optional": false },
+          "taskId": { "fieldType": { "type": "string" }, "optional": false },
+          "workflow": { "fieldType": { "type": "string" }, "optional": false },
+          "step": { "fieldType": { "type": "string" }, "optional": false },
+          "flowId": { "fieldType": { "type": "string" }, "optional": false }
+        }
+      },
+      "resource": { "type": "object", "value": { "id": { "fieldType": { "type": "string" }, "optional": false } } },
+      "changes": { "type": "object", "value": {} },
+      "parent": { "type": "object", "value": {} },
+      "idParts": ["name"],
+      "operations": [
+        {
+          "name": "enqueue",
+          "requires": "write",
+          "authorizeAt": "createdIn",
+          "execution": "mutation",
+          "idArguments": [],
+          "args": {
+            "spec": {
+              "optional": false,
+              "fieldType": {
+                "type": "object",
+                "value": {
+                  "pool": { "fieldType": { "type": "string" }, "optional": false },
+                  "taskId": { "fieldType": { "type": "string" }, "optional": false },
+                  "workflow": { "fieldType": { "type": "string" }, "optional": false },
+                  "step": { "fieldType": { "type": "string" }, "optional": false },
+                  "flowId": { "fieldType": { "type": "string" }, "optional": false }
+                }
+              }
+            }
+          },
+          "returns": { "type": "null" }
+        }
+      ]
+    }
+  ]
+}

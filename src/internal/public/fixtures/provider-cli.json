@@ -1,0 +1,113 @@
+[
+  {
+    "kind": "domain-host",
+    "exportName": "domainHost",
+    "resourceTypes": [
+      {
+        "name": "recordSet",
+        "cli": {
+          "name": "record-set",
+          "actions": {
+            "create": { "name": "create", "args": { "zone": "zone", "ttlSeconds": "ttl-seconds" } },
+            "get": { "name": "get", "args": { "id": "id" } },
+            "list": { "name": "list", "args": { "zone": "zone" } },
+            "update": { "name": "update", "args": { "id": "id", "values": "values", "ttlSeconds": "ttl-seconds" } },
+            "remove": { "name": "remove", "args": { "id": "id" } }
+          }
+        },
+        "module": "recordSets",
+        "label": "DNS record sets",
+        "description": "DNS records in a zone",
+        "permissions": ["read", "write"],
+        "requires": { "create": "write", "get": "read", "list": "read", "update": "write", "remove": "write" },
+        "spec": {
+          "type": "object",
+          "value": {
+            "zone": { "fieldType": { "type": "string" }, "optional": false },
+            "ttlSeconds": { "fieldType": { "type": "number" }, "optional": true }
+          }
+        },
+        "resource": { "type": "object", "value": { "id": { "fieldType": { "type": "string" }, "optional": false } } },
+        "changes": {
+          "type": "object",
+          "value": {
+            "values": { "fieldType": { "type": "array", "value": { "type": "string" } }, "optional": true },
+            "ttlSeconds": { "fieldType": { "type": "number" }, "optional": true }
+          }
+        },
+        "parent": { "type": "object", "value": { "zone": { "fieldType": { "type": "string" }, "optional": false } } },
+        "idParts": ["zone"],
+        "operations": []
+      }
+    ]
+  },
+  {
+    "kind": "git-host",
+    "exportName": "gitHost",
+    "resourceTypes": [
+      {
+        "name": "pullRequest",
+        "cli": {
+          "name": "pull-request",
+          "actions": {
+            "create": { "name": "create", "args": {} },
+            "get": { "name": "get", "args": { "id": "id" } },
+            "list": { "name": "list", "args": {} },
+            "update": { "name": "update", "args": { "id": "id" } },
+            "remove": { "name": "remove", "args": { "id": "id" } }
+          }
+        },
+        "module": "pullRequests",
+        "label": "Pull requests",
+        "description": "Changes proposed to a repository",
+        "permissions": ["read", "write"],
+        "requires": { "create": "write", "get": "read", "list": "read", "update": "write", "remove": "write" },
+        "spec": { "type": "object", "value": {} },
+        "resource": { "type": "object", "value": { "id": { "fieldType": { "type": "string" }, "optional": false } } },
+        "changes": { "type": "object", "value": {} },
+        "parent": { "type": "object", "value": {} },
+        "idParts": ["name"],
+        "operations": []
+      },
+      {
+        "name": "repository",
+        "cli": {
+          "name": "repository",
+          "actions": {
+            "create": { "name": "create", "args": {} },
+            "get": { "name": "get", "args": { "id": "id" } },
+            "list": { "name": "list", "args": {} },
+            "update": { "name": "update", "args": { "id": "id" } },
+            "remove": { "name": "remove", "args": { "id": "id" } },
+            "sourceWriteAccess": {
+              "name": "source-write-access",
+              "args": { "id": "id", "repositoryImmutableId": "repository-immutable-id", "ownerImmutableId": "owner-immutable-id" }
+            }
+          }
+        },
+        "module": "repositories",
+        "label": "Repositories",
+        "description": "Git repositories",
+        "permissions": ["read", "write"],
+        "requires": { "create": "write", "get": "read", "list": "read", "update": "write", "remove": "write" },
+        "spec": { "type": "object", "value": {} },
+        "resource": { "type": "object", "value": { "id": { "fieldType": { "type": "string" }, "optional": false } } },
+        "changes": { "type": "object", "value": {} },
+        "parent": { "type": "object", "value": {} },
+        "idParts": ["name"],
+        "operations": [
+          {
+            "name": "sourceWriteAccess",
+            "requires": "read",
+            "idArguments": [],
+            "args": {
+              "repositoryImmutableId": { "fieldType": { "type": "string" }, "optional": false },
+              "ownerImmutableId": { "fieldType": { "type": "string" }, "optional": false }
+            },
+            "returns": { "type": "object", "value": { "writable": { "fieldType": { "type": "boolean" }, "optional": false } } }
+          }
+        ]
+      }
+    ]
+  }
+]
