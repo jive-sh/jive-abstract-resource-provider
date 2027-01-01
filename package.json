@@ -26,7 +26,7 @@
   "scripts": {
     "jive:cicd:build:plan": "jive-abstraction cicd build-plan",
     "jive:cicd:build": "jive-abstraction cicd build",
-    "jive:cicd:audit": "jive-abstraction cicd audit || (bun --config=node_modules/jive-abstract-abstraction/node_modules/jive-abstract-library/bunfig.toml fmt --no-script --no-config --no-editorconfig && git diff -- src/internal/public/cli-names.ts; exit 1)",
+    "jive:cicd:audit": "jive-abstraction cicd audit",
     "jive:cicd:deploy:plan": "jive-abstraction cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-abstraction cicd upload-artifacts",
     "jive:cicd:deploy": "jive-abstraction cicd deploy",
