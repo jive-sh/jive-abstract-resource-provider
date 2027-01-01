@@ -150,7 +150,7 @@ test("TypeScript checks both declaration helpers and rejects hand-written aliase
     ...host,
     getSourceFile(name, ...args) {
       if (name === path) return file;
-      return Option.getOrUndefined(Option.fromUndefinedOr(host.getSourceFile(name, ...args)));
+      return Option.getOrThrowWith(Option.fromUndefinedOr(host.getSourceFile(name, ...args)), () => new Error(`Missing TypeScript input ${name}`));
     },
   });
   const failures = new Set<string>();

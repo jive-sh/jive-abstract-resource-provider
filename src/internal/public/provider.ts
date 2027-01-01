@@ -284,10 +284,10 @@ type CheckedSetup<Setup extends SetupDefinition> = {
 type SetupNameCheck<Setup extends SetupDefinition> = [Setup] extends [CheckedSetup<Setup>] ? [] : [never];
 
 // A declaration cannot override the generated names or supply setup to an overload that omits it.
-type WithoutFields<Keys extends string> = { readonly [Key in Keys]?: never };
+type WithoutFields<Input, Keys extends string> = Record<Extract<keyof Input, Keys>, never>;
 
 type CheckedResource<Type extends ResourceTypeDefinition> = CheckedInputs<Type["spec"], Type["changes"], Type["parent"], Type["operations"]> &
-  WithoutFields<"cli" | "cliName"> & {
+  WithoutFields<Type, "cli" | "cliName"> & {
     readonly setup: Option.Option<CheckedSetup<SetupOf<Type>>>;
   };
 
@@ -399,10 +399,11 @@ export function defineResourceType<
   CreatedInParts extends string,
   ListedInParts extends string,
   const Module extends string,
+  const Input extends object,
   const Events extends Readonly<Record<string, EventDefinition>>,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> &
-    WithoutFields<"setup"> & {
+    Input & NoInfer<WithoutFields<Input, "setup">> & {
       readonly events: Events;
     },
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, Events> & {
@@ -419,8 +420,9 @@ export function defineResourceType<
   CreatedInParts extends string,
   ListedInParts extends string,
   const Module extends string,
+  const Input extends object,
 >(
-  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & WithoutFields<"setup">,
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & Input & NoInfer<WithoutFields<Input, "setup">>,
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, NoEvents> & {
   readonly module: Module;
 };
