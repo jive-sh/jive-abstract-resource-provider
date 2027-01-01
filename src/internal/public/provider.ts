@@ -259,12 +259,7 @@ export type ProviderDefinition = ResourceProviderDefinition;
 
 type InvalidNames<Names extends PropertyKey> = Exclude<Names, Exclude<StrictCamelCase<Names & string>, "constructor" | "prototype">>;
 
-type CheckedInputs<
-  Spec extends Shape,
-  Changes extends Shape,
-  Parent extends Shape,
-  Operations extends Readonly<Record<string, OperationDefinition>>,
-> = {
+type CheckedInputs<Spec extends Shape, Changes extends Shape, Parent extends Shape, Operations extends Readonly<Record<string, OperationDefinition>>> = {
   readonly spec: { readonly fields: Record<InvalidNames<keyof Spec["fields"]>, never> };
   readonly changes: { readonly fields: Record<InvalidNames<keyof Changes["fields"]>, never> };
   readonly parent: { readonly fields: Record<InvalidNames<keyof Parent["fields"]>, never> };
@@ -403,7 +398,8 @@ export function defineResourceType<
   const Events extends Readonly<Record<string, EventDefinition>>,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> &
-    Input & NoInfer<WithoutFields<Input, "setup">> & {
+    Input &
+    NoInfer<WithoutFields<Input, "setup">> & {
       readonly events: Events;
     },
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, Events> & {
@@ -422,7 +418,9 @@ export function defineResourceType<
   const Module extends string,
   const Input extends object,
 >(
-  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & Input & NoInfer<WithoutFields<Input, "setup">>,
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> &
+    Input &
+    NoInfer<WithoutFields<Input, "setup">>,
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, NoEvents> & {
   readonly module: Module;
 };

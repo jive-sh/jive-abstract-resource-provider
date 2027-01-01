@@ -297,7 +297,10 @@ const isReservedArgument = (argument: string, { authorizeOn }: Pick<OperationDef
   RESERVED_OPERATION_ARGUMENTS.some((reserved) => reserved === argument) && !(argument === "spec" && authorizeOn === "createdIn");
 
 // Only the first level of CRUD input objects becomes flags. A scalar keeps the wrapper's own name.
-const wrapperFields = ({ key, validator }: {
+const wrapperFields = ({
+  key,
+  validator,
+}: {
   readonly key: "spec" | "parent" | "changes";
   readonly validator: SerializedValidator;
 }): SerializedOperation["args"] => {
@@ -331,13 +334,16 @@ const argumentNames = ({ fields, extra }: ActionInput): ReadonlyArray<string> =>
 const cliNames = ({ name, actions }: { readonly name: string; readonly actions: ReadonlyArray<ActionInput> }): ResourceCliNames => ({
   name: toKebabCase(name),
   actions: Object.fromEntries(
-    actions.map((action) => [
-      action.name,
-      {
-        name: toKebabCase(action.name),
-        args: Object.fromEntries(argumentNames(action).map((argument) => [argument, toKebabCase(argument)])),
-      },
-    ] as const),
+    actions.map(
+      (action) =>
+        [
+          action.name,
+          {
+            name: toKebabCase(action.name),
+            args: Object.fromEntries(argumentNames(action).map((argument) => [argument, toKebabCase(argument)])),
+          },
+        ] as const,
+    ),
   ),
 });
 

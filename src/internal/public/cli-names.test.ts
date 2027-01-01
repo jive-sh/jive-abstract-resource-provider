@@ -80,10 +80,7 @@ test("setup, linked resources and custom actions keep their validator and argume
           stagePreviewFiles: { name: "stage-preview-files", args: { id: "id", files: "files", expectedHeadSha: "expected-head-sha" } },
         },
       },
-      operations: [
-        { name: "publishedFiles" },
-        { name: "stagePreviewFiles", args: { expectedHeadSha: { fieldType: { type: "string" }, optional: true } } },
-      ],
+      operations: [{ name: "publishedFiles" }, { name: "stagePreviewFiles", args: { expectedHeadSha: { fieldType: { type: "string" }, optional: true } } }],
     },
   ]);
   expect(Result.isSuccess(decode(json))).toBe(true);
