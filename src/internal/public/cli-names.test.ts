@@ -73,7 +73,7 @@ const decode = Schema.decodeUnknownResult(ResourceProviderManifestSchema, { onEx
 
 test("the downstream fixtures are exactly the two published jive.resourceProvider blocks", () => {
   const manifests = [Result.getOrThrow(extract({ domainHost }, domainHost.kind)), Result.getOrThrow(extract({ gitHost }, gitHost.kind))];
-  expect(manifests.map((manifest) => encode(manifest))).toEqual(fixture);
+  expect(manifests.map((manifest) => encode(manifest))).toEqual<typeof fixture>(fixture);
   expect(fixture.map((json) => Result.getOrThrow(decode(json)))).toEqual(manifests);
 
   const name: CliNamesOf<typeof gitHost>["pullRequest"]["name"] = "pull-request";
@@ -257,7 +257,7 @@ const workpool = defineResourceProvider({ kind: "workpool", resourceTypes: { tas
 
 test("workpool.task create keeps workflow in JSON while --workflow selects a routing binding", () => {
   const manifest = Result.getOrThrow(extract({ workpool }, workpool.kind));
-  expect(encode(manifest)).toEqual(workpoolFixture);
+  expect(encode(manifest)).toEqual<typeof workpoolFixture>(workpoolFixture);
   expect(Result.getOrThrow(decode(workpoolFixture))).toEqual(manifest);
   const resource = Option.getOrThrow(Arr.head(manifest.resourceTypes));
   const cli = Option.getOrThrow(Option.fromUndefinedOr(resource.cli));
@@ -313,7 +313,7 @@ test("serialized scalar CRUD inputs keep their wrapper flag and a null parent ta
     };
     const scalar = { ...resource, spec: { type: "string" }, changes: { type: "number" }, parent, cli: { ...cli, actions } };
     const input = { ...json, resourceTypes: [scalar] };
-    expect(encode(Result.getOrThrow(decode(input)))).toEqual(input);
+    expect(encode(Result.getOrThrow(decode(input)))).toEqual<typeof input>(input);
     for (const change of [
       { create: { name: "create", args: {} } },
       { list: { name: "list", args: parent.type === "null" ? { parent: "parent" } : {} } },

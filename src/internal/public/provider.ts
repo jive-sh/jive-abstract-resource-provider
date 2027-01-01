@@ -280,6 +280,9 @@ type CheckedSetup<Setup extends SetupDefinition> = {
   readonly resourceArguments: ReadonlyArray<{ readonly argument: StrictCamelCase<Setup["resourceArguments"][number]["argument"]> }>;
 };
 
+// Infer the entire setup first. Contextually typing its linked arguments with the name check widens their literal names.
+type SetupNameCheck<Setup extends SetupDefinition> = [Setup] extends [CheckedSetup<Setup>] ? [] : [never];
+
 type CheckedResource<Type extends ResourceTypeDefinition> = CheckedInputs<Type["spec"], Type["changes"], Type["parent"], Type["operations"]> & {
   readonly setup: Option.Option<CheckedSetup<SetupOf<Type>>>;
   readonly cli?: never;
@@ -356,9 +359,10 @@ export function defineResourceType<
   const Events extends Readonly<Record<string, EventDefinition>>,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
-    readonly setup: Setup & NoInfer<CheckedSetup<Setup>>;
+    readonly setup: Setup;
     readonly events: Events;
   },
+  ...invalidSetup: SetupNameCheck<Setup>
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup, Events> & {
   readonly module: Module;
 };
@@ -376,8 +380,9 @@ export function defineResourceType<
   const Setup extends SetupDefinition<Permission>,
 >(
   type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
-    readonly setup: Setup & NoInfer<CheckedSetup<Setup>>;
+    readonly setup: Setup;
   },
+  ...invalidSetup: SetupNameCheck<Setup>
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Setup, NoEvents> & {
   readonly module: Module;
 };
