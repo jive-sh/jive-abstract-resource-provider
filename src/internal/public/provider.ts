@@ -283,11 +283,13 @@ type CheckedSetup<Setup extends SetupDefinition> = {
 // Infer the entire setup first. Contextually typing its linked arguments with the name check widens their literal names.
 type SetupNameCheck<Setup extends SetupDefinition> = [Setup] extends [CheckedSetup<Setup>] ? [] : [never];
 
-type CheckedResource<Type extends ResourceTypeDefinition> = CheckedInputs<Type["spec"], Type["changes"], Type["parent"], Type["operations"]> & {
-  readonly setup: Option.Option<CheckedSetup<SetupOf<Type>>>;
-  readonly cli?: never;
-  readonly cliName?: never;
-};
+// A declaration cannot override the generated names or supply setup to an overload that omits it.
+type WithoutFields<Keys extends string> = Partial<Readonly<Record<Keys, never>>>;
+
+type CheckedResource<Type extends ResourceTypeDefinition> = CheckedInputs<Type["spec"], Type["changes"], Type["parent"], Type["operations"]> &
+  WithoutFields<"cli" | "cliName"> & {
+    readonly setup: Option.Option<CheckedSetup<SetupOf<Type>>>;
+  };
 
 type LegacyResource<Kind extends string> = Kind extends typeof LEGACY_INFERENCE.kind ? typeof LEGACY_INFERENCE.name : never;
 
@@ -399,10 +401,10 @@ export function defineResourceType<
   const Module extends string,
   const Events extends Readonly<Record<string, EventDefinition>>,
 >(
-  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
-    readonly setup?: never;
-    readonly events: Events;
-  },
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> &
+    WithoutFields<"setup"> & {
+      readonly events: Events;
+    },
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, Events> & {
   readonly module: Module;
 };
@@ -418,9 +420,7 @@ export function defineResourceType<
   ListedInParts extends string,
   const Module extends string,
 >(
-  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & {
-    readonly setup?: never;
-  },
+  type: ResourceTypeInput<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, Module> & WithoutFields<"setup">,
 ): ResourceTypeDefinition<Spec, Resource, Changes, Parent, Permission, Operations, IdParts, CreatedInParts, ListedInParts, never, NoEvents> & {
   readonly module: Module;
 };

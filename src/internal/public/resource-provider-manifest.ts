@@ -407,8 +407,10 @@ export const SerializedResourceTypeSchema = Schema.Struct({
   events: Schema.OptionFromOptionalKey(Schema.Array(SerializedEventSchema)),
 }).check(
   Schema.makeFilter((resourceType) => {
-    if (resourceType.cli !== undefined) {
-      const { name, cli, operations } = resourceType;
+    const maybeCli = Option.fromUndefinedOr(resourceType.cli);
+    if (Option.isSome(maybeCli)) {
+      const { name, operations } = resourceType;
+      const cli = maybeCli.value;
       const typeLabel = `resourceTypes.${name}`;
       if (name === LEGACY_INFERENCE.name ? cli.name !== name : toCamelCase(cli.name) !== name) {
         return `${typeLabel}.cli.name does not match the wire name`;
@@ -471,16 +473,18 @@ export const ResourceProviderManifestSchema = Schema.Struct({
   resourceTypes: Schema.Array(SerializedResourceTypeSchema),
 }).check(
   Schema.makeFilter(({ kind, resourceTypes }) => {
-    if (resourceTypes.every((type) => type.cli === undefined)) return true;
+    if (resourceTypes.every((type) => Option.isNone(Option.fromUndefinedOr(type.cli)))) return true;
     const owners = new Map<string, string>();
     for (const type of resourceTypes) {
-      const { name, cli } = type;
-      if (cli === undefined) return `resourceTypes.${name}.cli is missing`;
+      const { name } = type;
+      const maybeCli = Option.fromUndefinedOr(type.cli);
+      if (Option.isNone(maybeCli)) return `resourceTypes.${name}.cli is missing`;
+      const cli = maybeCli.value;
       if (name === LEGACY_INFERENCE.name && kind !== LEGACY_INFERENCE.kind) return `resourceTypes.${name} must use strict camelCase`;
       const checked = checkCliNames({ kind, type, cli });
       if (checked !== true) return checked;
-      const owner = owners.get(cli.name);
-      if (owner !== undefined) return `resourceTypes.${name} collides with resourceTypes.${owner} on CLI name "${cli.name}"`;
+      const maybeOwner = Option.fromUndefinedOr(owners.get(cli.name));
+      if (Option.isSome(maybeOwner)) return `resourceTypes.${name} collides with resourceTypes.${maybeOwner.value} on CLI name "${cli.name}"`;
       owners.set(cli.name, name);
     }
     return true;

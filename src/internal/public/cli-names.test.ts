@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { v } from "convex/values";
-import { Array as Arr, Option, Result, Schema } from "effect";
+import { Array as Arr, Option, Result, Schema, Struct } from "effect";
+import { resolve } from "node:path";
+import ts from "typescript";
+import tsconfig from "../../../tsconfig.json";
 import {
   defineProvider,
   defineResourceProvider,
@@ -146,53 +149,93 @@ test("strict camelCase has a reversible CLI spelling", () => {
   }
 });
 
-test("TypeScript checks both declaration helpers and rejects hand-written aliases", () => {
-  const base = { ...common, module: "sites", label: "Sites", description: "Published sites" };
-  // @ts-expect-error A CLI spelling cannot be used as the wire key.
-  defineResourceProvider({ kind: "domain-host", resourceTypes: { "record-set": recordSet } });
-  // @ts-expect-error Acronyms must be written as words.
-  defineProvider({ kind: "git-host", resourceTypes: { getURL: repository } });
-  // @ts-expect-error Only the build declares CLI spellings.
-  defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, cli: { name: "repo" } } } });
-  // @ts-expect-error Operation names start with a lowercase ASCII letter.
-  defineResourceType({ ...base, operations: { SourceWriteAccess: sourceWriteAccess } });
-  // @ts-expect-error Operation arguments cannot contain underscores.
-  defineResourceType({ ...base, operations: { check: { ...sourceWriteAccess, args: { owner_id: v.string() } } } });
-  // @ts-expect-error CRUD flags follow the same grammar.
-  defineResourceType({ ...base, changes: v.object({ ttlS: v.number() }) });
-  const setup = { ...SETUP_DEFAULTS, requires: "read", args: {}, returns: v.null() } as const;
-  const linked = { argument: "source_repo", provider: "git-host", resourceType: "repository", optional: false } as const;
-  const nonInline = { ...base, setup: { ...setup, resourceArguments: [linked] } };
-  // @ts-expect-error An invalid setup cannot fall through to the overload without setup.
-  defineResourceType(nonInline);
-  const withEvents = { ...base, events: {}, setup: { ...setup, resourceArguments: [], args: { workflow_file: v.string() } } };
-  // @ts-expect-error The events-only overload must also exclude a supplied setup.
-  defineResourceType(withEvents);
-  const invalid = Option.some(nonInline.setup);
-  // @ts-expect-error Linked setup arguments also become flags.
-  defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, setup: invalid } } });
-  // @ts-expect-error A structural definition cannot bypass the operation name check.
-  defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, operations: { "check-pin": sourceWriteAccess } } } });
+// The compiler fixture imports the same validators and resources that the manifest tests exercise.
+export { common, recordSet, repository, sourceWriteAccess };
+
+test("TypeScript checks both declaration helpers and rejects hand-written aliases", { timeout: 30_000 }, () => {
+  const rejected = [
+    'defineResourceProvider({ kind: "domain-host", resourceTypes: { "record-set": recordSet } });',
+    'defineProvider({ kind: "git-host", resourceTypes: { getURL: repository } });',
+    'defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, cli: { name: "repo" } } } });',
+    "defineResourceType({ ...base, operations: { SourceWriteAccess: sourceWriteAccess } });",
+    "defineResourceType({ ...base, operations: { check: { ...sourceWriteAccess, args: { owner_id: v.string() } } } });",
+    "defineResourceType({ ...base, changes: v.object({ ttlS: v.number() }) });",
+    "defineResourceType(nonInline);",
+    "defineResourceType(withEvents);",
+    'defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, setup: Option.some(nonInline.setup) } } });',
+    'defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, operations: { "check-pin": sourceWriteAccess } } } });',
+  ];
+  // Keep each call on its own line so an error on one declaration cannot satisfy a different case.
+  const lines = [
+    'import { v } from "convex/values";',
+    'import { Option } from "effect";',
+    'import { defineProvider, defineResourceProvider, defineResourceType, SETUP_DEFAULTS, type SetupDefinition } from "../../index";',
+    'import { common, recordSet, repository, sourceWriteAccess } from "./cli-names.test";',
+    'const base = { ...common, module: "sites", label: "Sites", description: "Published sites" };',
+    'const setup = { ...SETUP_DEFAULTS, requires: "read", resourceArguments: [], returns: v.null() } satisfies SetupDefinition<"read">;',
+    'const linked = <Name extends string>(argument: Name) => ({ argument, provider: "git-host", resourceType: "repository", optional: false });',
+    'const nonInline = { ...base, setup: { ...setup, resourceArguments: [linked("source_repo")] } };',
+    "const withEvents = { ...base, events: {}, setup: { ...setup, args: { workflow_file: v.string() } } };",
+    'const valid = { ...base, setup: { ...setup, resourceArguments: [linked("sourceRepo")] } };',
+    'defineResourceProvider({ kind: "domain-host", resourceTypes: { recordSet } });',
+    'defineProvider({ kind: "git-host", resourceTypes: { getUrl: repository } });',
+    "defineResourceType({ ...base, operations: { sourceWriteAccess } });",
+    "defineResourceType({ ...base, operations: { check: { ...sourceWriteAccess, args: { ownerId: v.string() } } } });",
+    "defineResourceType({ ...base, changes: v.object({ ttlSeconds: v.number() }) });",
+    "defineResourceType(valid);",
+    "defineResourceType({ ...withEvents, setup: { ...setup, args: { workflowFile: v.string() } } });",
+    'defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, setup: Option.some(valid.setup) } } });',
+    'defineProvider({ kind: "git-host", resourceTypes: { repository: { ...repository, operations: { checkPin: sourceWriteAccess } } } });',
+    ...rejected,
+  ];
+  const root = resolve(import.meta.dir, "../../..");
+  const { options, errors } = ts.parseJsonConfigFileContent(tsconfig, ts.sys, root);
+  expect(errors).toEqual([]);
+  const path = resolve(import.meta.dir, "cli-names.declarations.ts");
+  const file = ts.createSourceFile(path, lines.join("\n"), ts.ScriptTarget.Latest);
+  const host = ts.createCompilerHost(options);
+  const program = ts.createProgram([path], options, {
+    ...host,
+    getSourceFile: (name, ...args) => (name === path ? file : host.getSourceFile(name, ...args)),
+  });
+  const failures = new Set<string>();
+  for (const diagnostic of ts.getPreEmitDiagnostics(program, file)) {
+    const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n");
+    expect(diagnostic.file === file, message).toBe(true);
+    expect([2322, 2345, 2353, 2554, 2769], message).toContain(diagnostic.code);
+    const start = Option.getOrThrow(Option.fromUndefinedOr(diagnostic.start));
+    const { line } = file.getLineAndCharacterOfPosition(start);
+    failures.add(Option.getOrThrow(Arr.get(lines, line)));
+  }
+  expect(failures).toEqual(new Set(rejected));
 });
 
-test.each(["", "RecordSet", "record-set", "record_set", "recordURL", "recordX", "$name", "2days", "naïve", "id\n"].map((name) => ({ name })))(
-  "rejects invalid declarations at build time for $name",
-  ({ name }) => {
-    expect(isStrictCamelCase(name)).toBe(false);
-    const bad = { [name]: v.string() };
-    for (const resourceTypes of [
-      { [name]: repository },
-      { repository: { ...repository, operations: { [name]: sourceWriteAccess } } },
-      { repository: { ...repository, operations: { inspect: { ...sourceWriteAccess, args: bad } } } },
-      { repository: { ...repository, spec: v.object(bad) } },
-      { repository: { ...repository, changes: v.object(bad) } },
-      { repository: { ...repository, parent: v.object(bad) } },
-      { repository: { ...repository, setup: Option.some({ ...SETUP_DEFAULTS, requires: "write", resourceArguments: [], args: bad, returns: v.null() }) } },
-    ]) {
-      expect(Result.isFailure(extract({ gitHost: { kind: "git-host", resourceTypes } }, "git-host"))).toBe(true);
-    }
-  },
-);
+test.each([
+  { name: "" },
+  { name: "RecordSet" },
+  { name: "record-set" },
+  { name: "record_set" },
+  { name: "recordURL" },
+  { name: "recordX" },
+  { name: "$name" },
+  { name: "2days" },
+  { name: "naïve" },
+  { name: "id\n" },
+])("rejects invalid declarations at build time for $name", ({ name }) => {
+  expect(isStrictCamelCase(name)).toBe(false);
+  const bad = { [name]: v.string() };
+  for (const resourceTypes of [
+    { [name]: repository },
+    { repository: { ...repository, operations: { [name]: sourceWriteAccess } } },
+    { repository: { ...repository, operations: { inspect: { ...sourceWriteAccess, args: bad } } } },
+    { repository: { ...repository, spec: v.object(bad) } },
+    { repository: { ...repository, changes: v.object(bad) } },
+    { repository: { ...repository, parent: v.object(bad) } },
+    { repository: { ...repository, setup: Option.some({ ...SETUP_DEFAULTS, requires: "write", resourceArguments: [], args: bad, returns: v.null() }) } },
+  ]) {
+    expect(Result.isFailure(extract({ gitHost: { kind: "git-host", resourceTypes } }, "git-host"))).toBe(true);
+  }
+});
 
 test("a legacy binding and a new resource may not claim the same CLI target", () => {
   const agentic = { kind: "agentic", resourceTypes: { "generative-inference": repository, generativeInference: pullRequest } };
@@ -218,8 +261,8 @@ test("legacy manifests round trip without generated names, while partial, forged
   const json = encode(Result.getOrThrow(extract({ gitHost }, "git-host")));
   const request = Option.getOrThrow(Arr.head(json.resourceTypes));
   const repo = Option.getOrThrow(Arr.get(json.resourceTypes, 1));
-  const { cli: generated, ...legacy } = repo;
-  const cli = Option.getOrThrow(Option.fromUndefinedOr(generated));
+  const cli = Option.getOrThrow(Option.fromUndefinedOr(repo.cli));
+  const legacy = Struct.omit(repo, ["cli"]);
   const older = { ...json, resourceTypes: [{ ...legacy, name: "repository_1" }] };
   expect(encode(Result.getOrThrow(decode(older)))).toEqual(older);
   expect(Result.isFailure(decode({ ...json, resourceTypes: [request, legacy] }))).toBe(true);
@@ -262,16 +305,22 @@ test("workpool.task create keeps workflow in JSON while --workflow selects a rou
   const resource = Option.getOrThrow(Arr.head(manifest.resourceTypes));
   const cli = Option.getOrThrow(Option.fromUndefinedOr(resource.cli));
   const args: CliNamesOf<typeof workpool>["task"]["actions"]["create"]["args"] = { pool: "pool", taskId: "task-id", step: "step", flowId: "flow-id" };
-  expect(cli.actions["create"]?.args).toEqual(args);
-  expect(cli.actions["enqueue"]?.args).toEqual({ id: "id", spec: "spec" });
+  const create = Option.getOrThrow(Option.fromUndefinedOr(cli.actions["create"]));
+  const enqueue = Option.getOrThrow(Option.fromUndefinedOr(cli.actions["enqueue"]));
+  expect(create.args).toEqual(args);
+  expect(enqueue.args).toEqual({ id: "id", spec: "spec" });
   expect(resource.spec).toMatchObject({ type: "object", value: { workflow: { fieldType: { type: "string" }, optional: false } } });
-  // @ts-expect-error The JSON field is never a routing flag or a flattened task flag.
-  const workflow: keyof typeof args = "workflow";
-  expect(Object.hasOwn(args, workflow)).toBe(false);
+  type HasWorkflowFlag = "workflow" extends keyof typeof args ? true : false;
+  const hasWorkflowFlag: HasWorkflowFlag = false;
+  expect(Object.hasOwn(create.args, "workflow")).toBe(hasWorkflowFlag);
 
   const json = Option.getOrThrow(Arr.head(workpoolFixture.resourceTypes));
   const { actions } = json.cli;
-  for (const flags of [{ ...args, workflow: "workflow" }, { ...args, workflow: "task-workflow" }, { ...args, taskWorkflow: "task-workflow" }]) {
+  for (const flags of [
+    { ...args, workflow: "workflow" },
+    { ...args, workflow: "task-workflow" },
+    { ...args, taskWorkflow: "task-workflow" },
+  ]) {
     const forged = { ...json, cli: { ...json.cli, actions: { ...actions, create: { name: "create", args: flags } } } };
     expect(Result.isFailure(decode({ ...workpoolFixture, resourceTypes: [forged] }))).toBe(true);
   }
