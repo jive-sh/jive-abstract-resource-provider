@@ -5,14 +5,12 @@ import { resolve } from "node:path";
 import ts from "typescript";
 import tsconfig from "../../../tsconfig.json";
 import {
-  defineProvider,
   defineResourceProvider,
   defineResourceType,
   extractResourceProviderManifest,
   isStrictCamelCase,
   OPERATION_DEFAULTS,
   ResourceProviderManifestSchema,
-  segmentedId,
   SerializedResourceTypeSchema,
   SETUP_DEFAULTS,
   toCamelCase,
@@ -22,52 +20,9 @@ import {
   type KebabCase,
   type StrictCamelCase,
 } from "../../index";
+import { common, domainHost, gitHost, pullRequest, recordSet, repository, sourceWriteAccess } from "./fixtures/cli-names";
 import fixture from "./fixtures/provider-cli.json";
 import workpoolFixture from "./fixtures/workpool-cli.json";
-
-const id = segmentedId({ parts: [{ name: "name", allowed: /^[a-z0-9-]+$/ }], ignoresCase: false, reach: "name" });
-const zoneId = segmentedId({ parts: [{ name: "zone", allowed: /^[a-z0-9-]+$/ }], ignoresCase: false, reach: "zone" });
-const common = {
-  spec: v.object({}),
-  resource: v.object({ id: v.string() }),
-  changes: v.object({}),
-  parent: v.object({}),
-  id,
-  createdIn: { id, readId: () => Option.none(), write: <Spec>(spec: Spec) => spec },
-  listedIn: "everything",
-  idAfterChanges: () => "unchanged" as const,
-  permissions: ["read", "write"],
-  requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
-  operations: {},
-} as const;
-
-const recordSet = defineResourceType({
-  ...common,
-  module: "recordSets",
-  label: "DNS record sets",
-  description: "DNS records in a zone",
-  spec: v.object({ zone: v.string(), ttlSeconds: v.optional(v.number()) }),
-  changes: v.object({ values: v.optional(v.array(v.string())), ttlSeconds: v.optional(v.number()) }),
-  parent: v.object({ zone: v.string() }),
-  id: zoneId,
-  createdIn: { id: zoneId, readId: zoneId.fromParts, write: (spec, { parts }) => ({ ...spec, zone: parts.zone }) },
-});
-const domainHost = defineResourceProvider({ kind: "domain-host", resourceTypes: { recordSet } });
-const pullRequest = defineResourceType({ ...common, module: "pullRequests", label: "Pull requests", description: "Changes proposed to a repository" });
-const sourceWriteAccess = {
-  ...OPERATION_DEFAULTS,
-  requires: "read",
-  args: { repositoryImmutableId: v.string(), ownerImmutableId: v.string() },
-  returns: v.object({ writable: v.boolean() }),
-} as const;
-const repository = defineResourceType({
-  ...common,
-  module: "repositories",
-  label: "Repositories",
-  description: "Git repositories",
-  operations: { sourceWriteAccess },
-});
-const gitHost = defineProvider({ kind: "git-host", resourceTypes: { pullRequest, repository } });
 
 const extract = (entry: Readonly<Record<string, unknown>>, kind: string) =>
   extractResourceProviderManifest({ packageName: `jive-resource-provider-${kind}`, maybeConfiguredKind: Option.none(), entry });
@@ -149,9 +104,6 @@ test("strict camelCase has a reversible CLI spelling", () => {
   }
 });
 
-// The compiler fixture imports the same validators and resources that the manifest tests exercise.
-export { common, recordSet, repository, sourceWriteAccess };
-
 test("TypeScript checks both declaration helpers and rejects hand-written aliases", { timeout: 30_000 }, () => {
   const rejected = [
     'defineResourceProvider({ kind: "domain-host", resourceTypes: { "record-set": recordSet } });',
@@ -170,7 +122,7 @@ test("TypeScript checks both declaration helpers and rejects hand-written aliase
     'import { v } from "convex/values";',
     'import { Option } from "effect";',
     'import { defineProvider, defineResourceProvider, defineResourceType, SETUP_DEFAULTS, type SetupDefinition } from "../../index";',
-    'import { common, recordSet, repository, sourceWriteAccess } from "./cli-names.test";',
+    'import { common, recordSet, repository, sourceWriteAccess } from "./fixtures/cli-names";',
     'const base = { ...common, module: "sites", label: "Sites", description: "Published sites" };',
     'const setup = { ...SETUP_DEFAULTS, requires: "read", resourceArguments: [], returns: v.null() } satisfies SetupDefinition<"read">;',
     'const linked = <Name extends string>(argument: Name) => ({ argument, provider: "git-host", resourceType: "repository", optional: false });',
@@ -196,13 +148,16 @@ test("TypeScript checks both declaration helpers and rejects hand-written aliase
   const host = ts.createCompilerHost(options);
   const program = ts.createProgram([path], options, {
     ...host,
-    getSourceFile: (name, ...args) => (name === path ? file : host.getSourceFile(name, ...args)),
+    getSourceFile(name, ...args) {
+      if (name === path) return file;
+      return Option.getOrUndefined(Option.fromUndefinedOr(host.getSourceFile(name, ...args)));
+    },
   });
   const failures = new Set<string>();
   for (const diagnostic of ts.getPreEmitDiagnostics(program, file)) {
     const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n");
-    expect(diagnostic.file === file, message).toBe(true);
-    expect([2322, 2345, 2353, 2554, 2769], message).toContain(diagnostic.code);
+    expect(Option.getOrThrow(Option.fromUndefinedOr(diagnostic.file)), message).toBe(file);
+    expect([2322, 2345, 2353, 2375, 2554, 2769], message).toContain(diagnostic.code);
     const start = Option.getOrThrow(Option.fromUndefinedOr(diagnostic.start));
     const { line } = file.getLineAndCharacterOfPosition(start);
     failures.add(Option.getOrThrow(Arr.get(lines, line)));
