@@ -57,11 +57,12 @@ describe("segmentedId", () => {
     { name: "repo", allowed: /^[A-Za-z0-9._-]+$/ },
   ];
 
-  test("parses and round-trips case-insensitive ids with lowercase reach", () => {
+  test("parses and round-trips case-insensitive ids with lowercase id and reach", () => {
     const repoId = segmentedId({ parts, ignoresCase: true, reach: "owner" });
     const parsed = { id: "acme/my-repo", reach: "acme", parts: { owner: "Acme", repo: "My-Repo" } };
     expect(repoId.parseId("Acme/My-Repo")).toEqual(Option.some(parsed));
     expect(repoId.fromParts(parsed.parts)).toEqual(Option.some(parsed));
+    expect(repoId.parseId("ABC/Repo")).toEqual(Option.some({ id: "abc/repo", reach: "abc", parts: { owner: "ABC", repo: "Repo" } }));
   });
 
   test.each(["", "only-one", "a/b/c", "Acme/..", "Acme/", "/Acme", "Acme/a b", "Acme/*", "Acme/repo\n"])("refuses %p", (text) => {
@@ -82,9 +83,20 @@ describe("segmentedId", () => {
     expect(format.parseId("abc")).toEqual(Option.some({ id: "abc", reach: "abc", parts: { constructor: "abc" } }));
   });
 
-  test("preserves case in id when ignoresCase is false while lowercasing reach", () => {
+  test("preserves case in id and reach when ignoresCase is false", () => {
     const repoId = segmentedId({ parts, ignoresCase: false, reach: "owner" });
-    expect(repoId.parseId("Acme/My-Repo")).toEqual(Option.some({ id: "Acme/My-Repo", reach: "acme", parts: { owner: "Acme", repo: "My-Repo" } }));
+    const parsed = { id: "Acme/My-Repo", reach: "Acme", parts: { owner: "Acme", repo: "My-Repo" } };
+    expect(repoId.parseId("Acme/My-Repo")).toEqual(Option.some(parsed));
+    expect(repoId.fromParts(parsed.parts)).toEqual(Option.some(parsed));
+  });
+
+  test("keeps mixed-case single-segment ids distinct in id and reach when ignoresCase is false", () => {
+    const driveId = segmentedId({ parts: [{ name: "file", allowed: /^[A-Za-z0-9_-]+$/ }], ignoresCase: false, reach: "file" });
+    const mixedCase = "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms";
+    expect(driveId.parseId(mixedCase)).toEqual(Option.some({ id: mixedCase, reach: mixedCase, parts: { file: mixedCase } }));
+    expect(driveId.fromParts({ file: mixedCase })).toEqual(Option.some({ id: mixedCase, reach: mixedCase, parts: { file: mixedCase } }));
+    expect(driveId.parseId("ABC")).toEqual(Option.some({ id: "ABC", reach: "ABC", parts: { file: "ABC" } }));
+    expect(driveId.parseId("abc")).toEqual(Option.some({ id: "abc", reach: "abc", parts: { file: "abc" } }));
   });
 
   test("exposes segmentedId metadata via getSegmentedIdMetadata without polluting enumerable keys", () => {
