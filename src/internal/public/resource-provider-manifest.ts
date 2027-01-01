@@ -1,4 +1,5 @@
 import { Array as Arr, Equal, Option, Predicate, Record, Result, Schema } from "effect";
+import { isStrictCamelCase, JSON_ONLY_INPUT, LEGACY_INFERENCE, toCamelCase, toKebabCase } from "./cli-names";
 import { getSegmentedIdExample, getSegmentedIdMetadata, isSafeId, matchesWhole, type IdFormat, type ParsedId, type SegmentedIdMetadata } from "./ids";
 import {
   EVENT_NAME_PATTERN,
@@ -57,7 +58,8 @@ export const RESERVED_OPERATION_ARGUMENTS = [
 
 const KIND_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-const RESOURCE_TYPE_NAME_PATTERN = /^(?:[A-Za-z_$][A-Za-z0-9_$]*|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)$/;
+// Older packages and references to their resources retain the wire grammar used before CLI metadata.
+const LEGACY_RESOURCE_TYPE_NAME_PATTERN = /^(?:[A-Za-z_$][A-Za-z0-9_$]*|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)$/;
 const SCOPED_PACKAGE_PATTERN = /^@[^/]+\/.+$/;
 const SCOPED_PROVIDER_SUFFIX_PREFIX = "resource-provider-";
 
@@ -116,7 +118,7 @@ const UNSAFE_PROPERTY_NAMES = new Set(["__proto__", "constructor", "prototype"])
 const isNonBlank = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 
 const resourceTypeNameError = (value: string): Option.Option<string> => {
-  if (!RESOURCE_TYPE_NAME_PATTERN.test(value)) return Option.some("must be an identifier or a lowercase kebab-case name starting with a letter");
+  if (!LEGACY_RESOURCE_TYPE_NAME_PATTERN.test(value)) return Option.some("must be an identifier or a lowercase kebab-case name starting with a letter");
   return UNSAFE_PROPERTY_NAMES.has(value) ? Option.some("cannot be a reserved Object property name") : Option.none();
 };
 
@@ -153,7 +155,7 @@ export const ArgumentNameSchema = Schema.String.check(
 });
 
 export const ResourceTypeNameSchema = Schema.String.check(
-  Schema.isPattern(RESOURCE_TYPE_NAME_PATTERN),
+  Schema.isPattern(LEGACY_RESOURCE_TYPE_NAME_PATTERN),
   Schema.makeFilter((value: string) => (UNSAFE_PROPERTY_NAMES.has(value) ? `"${value}" is a reserved Object property name` : true)),
 ).annotate({
   description:
@@ -259,8 +261,132 @@ export const SerializedOperationSchema = Schema.Struct({
 );
 export type SerializedOperation = typeof SerializedOperationSchema.Type;
 
+const CliName = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9]*(?:-[a-z][a-z0-9]+)*$/));
+
+/** Maps wire keys to the CLI spellings for one resource. Old provider packages omit the entire block. */
+export const ResourceCliNamesSchema = Schema.Struct({
+  name: CliName,
+  actions: Schema.Record(Schema.String, Schema.Struct({ name: CliName, args: Schema.Record(Schema.String, CliName) })),
+});
+export type ResourceCliNames = typeof ResourceCliNamesSchema.Type;
+
+interface ActionInput {
+  readonly name: string;
+  readonly fields: SerializedOperation["args"];
+  readonly extra: ReadonlyArray<string>;
+}
+
+interface ResourceInputs {
+  readonly name: string;
+  readonly spec: SerializedValidator;
+  readonly changes: SerializedValidator;
+  readonly parent: SerializedValidator;
+  readonly operations: ReadonlyArray<SerializedOperation>;
+  readonly setup: Option.Option<SerializedSetup>;
+}
+
+const reservedOperationError = ({ name, typeLabel }: { readonly name: string; readonly typeLabel: string }): Option.Option<string> => {
+  if (STANDARD_CRUD_ACTIONS.some((action) => action === name)) return Option.some(`collides with standard CRUD action "${name}"`);
+  if (name === SETUP_ACTION) {
+    return Option.some(`collides with reserved lifecycle action "${SETUP_ACTION}"; declare setup on ${typeLabel}.${SETUP_ACTION} instead`);
+  }
+  return Option.none();
+};
+
+const isReservedArgument = (argument: string, { authorizeOn }: Pick<OperationDefinition, "authorizeOn">): boolean =>
+  RESERVED_OPERATION_ARGUMENTS.some((reserved) => reserved === argument) && !(argument === "spec" && authorizeOn === "createdIn");
+
+// Only the first level of CRUD input objects becomes flags. A scalar keeps the wrapper's own name.
+const wrapperFields = ({
+  key,
+  validator,
+}: {
+  readonly key: "spec" | "parent" | "changes";
+  readonly validator: SerializedValidator;
+}): SerializedOperation["args"] => {
+  if (validator.type === "object") return validator.value;
+  if (key === "parent" && validator.type === "null") return {};
+  return { [key]: { fieldType: validator, optional: false } };
+};
+
+const actionInputs = ({ kind, type }: { readonly kind: string; readonly type: ResourceInputs }): ReadonlyArray<ActionInput> => {
+  const inputs: ReadonlyArray<ActionInput> = [
+    { name: "create", fields: wrapperFields({ key: "spec", validator: type.spec }), extra: [] },
+    { name: "get", fields: {}, extra: ["id"] },
+    { name: "list", fields: wrapperFields({ key: "parent", validator: type.parent }), extra: [] },
+    { name: "update", fields: wrapperFields({ key: "changes", validator: type.changes }), extra: ["id"] },
+    { name: "remove", fields: {}, extra: ["id"] },
+    ...type.operations.map(({ name, args }) => ({ name, fields: args, extra: ["id"] })),
+    ...Option.toArray(type.setup).map(({ resourceArguments, args }) => ({
+      name: SETUP_ACTION,
+      fields: args,
+      extra: ["id", ...resourceArguments.map(({ argument }) => argument)],
+    })),
+  ];
+  if (kind !== JSON_ONLY_INPUT.kind || type.name !== JSON_ONLY_INPUT.resource) return inputs;
+  return inputs.map((action) =>
+    action.name === JSON_ONLY_INPUT.action ? { ...action, fields: Record.remove(action.fields, JSON_ONLY_INPUT.argument) } : action,
+  );
+};
+
+const argumentNames = ({ fields, extra }: ActionInput): ReadonlyArray<string> => [...extra, ...Object.keys(fields)];
+
+const cliNames = ({ name, actions }: { readonly name: string; readonly actions: ReadonlyArray<ActionInput> }): ResourceCliNames => ({
+  name: toKebabCase(name),
+  actions: Object.fromEntries(
+    actions.map(
+      (action) =>
+        [
+          action.name,
+          {
+            name: toKebabCase(action.name),
+            args: Object.fromEntries(argumentNames(action).map((argument) => [argument, toKebabCase(argument)])),
+          },
+        ] as const,
+    ),
+  ),
+});
+
+const acceptsBoolean = (validator: SerializedValidator): boolean =>
+  validator.type === "boolean" || (validator.type === "union" && validator.value.some(acceptsBoolean));
+
+const RESERVED_FLAGS = new Set(["connector", "workflow", "input", "connection", "caller"]);
+
+const checkCliNames = ({ kind, type, cli }: { readonly kind: string; readonly type: ResourceInputs; readonly cli: ResourceCliNames }): string | true => {
+  const path = `resourceTypes.${type.name}`;
+  const actions = actionInputs({ kind, type });
+  const seen = new Set<string>();
+  for (const action of actions) {
+    const label = `${path}.cli.actions.${action.name}`;
+    const maybeEntry = Record.get(cli.actions, action.name);
+    if (Option.isNone(maybeEntry)) return `${label} is missing`;
+    const entry = maybeEntry.value;
+    if (seen.has(entry.name)) return `${label} collides with another action named "${entry.name}"`;
+    seen.add(entry.name);
+    if (UNSAFE_PROPERTY_NAMES.has(action.name) || toCamelCase(entry.name) !== action.name) return `${label} does not match the wire name`;
+
+    const names = argumentNames(action);
+    const flags = new Set(RESERVED_FLAGS);
+    for (const argument of names) {
+      const maybeFlag = Record.get(entry.args, argument);
+      if (Option.isNone(maybeFlag)) return `${label}.args.${argument} is missing`;
+      const flag = maybeFlag.value;
+      if (UNSAFE_PROPERTY_NAMES.has(argument) || toCamelCase(flag) !== argument) return `${label}.args.${argument} does not match the wire name`;
+      if (flags.has(flag)) return `${label}.args.${argument} collides with --${flag}`;
+      flags.add(flag);
+      if (Option.exists(Record.get(action.fields, argument), ({ fieldType }) => acceptsBoolean(fieldType))) {
+        if (flags.has(`no-${flag}`)) return `${label}.args.${argument} collides with --no-${flag}`;
+        flags.add(`no-${flag}`);
+      }
+    }
+    if (Object.keys(entry.args).length !== names.length) return `${label}.args contains undeclared arguments`;
+  }
+  return Object.keys(cli.actions).length === actions.length ? true : `${path}.cli.actions contains undeclared actions`;
+};
+
 export const SerializedResourceTypeSchema = Schema.Struct({
   name: ResourceTypeNameSchema,
+  cli: Schema.optionalKey(ResourceCliNamesSchema),
   module: IdentifierSchema,
   label: Schema.NonEmptyString,
   description: Schema.NonEmptyString,
@@ -287,6 +413,24 @@ export const SerializedResourceTypeSchema = Schema.Struct({
   events: Schema.OptionFromOptionalKey(Schema.Array(SerializedEventSchema)),
 }).check(
   Schema.makeFilter((resourceType) => {
+    const maybeCli = Option.fromUndefinedOr(resourceType.cli);
+    if (Option.isSome(maybeCli)) {
+      const { name, operations } = resourceType;
+      const cli = maybeCli.value;
+      const typeLabel = `resourceTypes.${name}`;
+      if (name === LEGACY_INFERENCE.name ? cli.name !== name : toCamelCase(cli.name) !== name) {
+        return `${typeLabel}.cli.name does not match the wire name`;
+      }
+      for (const operation of operations) {
+        const label = `${typeLabel}.operations.${operation.name}`;
+        const maybeError = reservedOperationError({ name: operation.name, typeLabel });
+        if (Option.isSome(maybeError)) return `${label} ${maybeError.value}`;
+        const authorizeOn = Option.isSome(operation.authorizeAt) ? "createdIn" : "resource";
+        for (const argument of Object.keys(operation.args)) {
+          if (isReservedArgument(argument, { authorizeOn })) return `${label}.args.${argument} collides with reserved call argument "${argument}"`;
+        }
+      }
+    }
     if (Option.isSome(resourceType.events)) {
       const seen = new Set<string>();
       for (const event of resourceType.events.value) {
@@ -333,7 +477,25 @@ export const ResourceProviderManifestSchema = Schema.Struct({
   kind: KindSchema,
   exportName: IdentifierSchema,
   resourceTypes: Schema.Array(SerializedResourceTypeSchema),
-});
+}).check(
+  Schema.makeFilter(({ kind, resourceTypes }) => {
+    if (resourceTypes.every((type) => Option.isNone(Option.fromUndefinedOr(type.cli)))) return true;
+    const owners = new Map<string, string>();
+    for (const type of resourceTypes) {
+      const { name } = type;
+      const maybeCli = Option.fromUndefinedOr(type.cli);
+      if (Option.isNone(maybeCli)) return `resourceTypes.${name}.cli is missing`;
+      const cli = maybeCli.value;
+      if (name === LEGACY_INFERENCE.name && kind !== LEGACY_INFERENCE.kind) return `resourceTypes.${name} must use strict camelCase`;
+      const checked = checkCliNames({ kind, type, cli });
+      if (checked !== true) return checked;
+      const maybeOwner = Option.fromUndefinedOr(owners.get(cli.name));
+      if (Option.isSome(maybeOwner)) return `resourceTypes.${name} collides with resourceTypes.${maybeOwner.value} on CLI name "${cli.name}"`;
+      owners.set(cli.name, name);
+    }
+    return true;
+  }),
+);
 export type ResourceProviderManifest = typeof ResourceProviderManifestSchema.Type;
 
 const isValidIdentifier = (value: string): boolean => IDENTIFIER_PATTERN.test(value) && !JS_RESERVED_WORDS.has(value);
@@ -777,9 +939,6 @@ const validateIdArguments = (
   return serialized;
 };
 
-const isReservedArgument = (argument: string, { authorizeOn }: Pick<OperationDefinition, "authorizeOn">): boolean =>
-  RESERVED_OPERATION_ARGUMENTS.some((reserved) => reserved === argument) && !(argument === "spec" && authorizeOn === "createdIn");
-
 const validateSetupResourceArguments = (
   input: Checked & { readonly rawArguments: unknown },
 ): { readonly resourceArguments: ReadonlyArray<SerializedResourceArgument>; readonly names: ReadonlySet<string> } => {
@@ -1059,12 +1218,9 @@ const validateOperation = (
   },
 ): Option.Option<SerializedOperation> => {
   const { label, problems, typeLabel, name, operation, permissions, permissionsByType } = input;
-  if (STANDARD_CRUD_ACTIONS.some((action) => action === name)) {
-    problems.push(`${label} collides with standard CRUD action "${name}"`);
-    return Option.none();
-  }
-  if (name === SETUP_ACTION) {
-    problems.push(`${label} collides with reserved lifecycle action "${SETUP_ACTION}"; declare setup on ${typeLabel}.${SETUP_ACTION} instead`);
+  const maybeReserved = reservedOperationError({ name, typeLabel });
+  if (Option.isSome(maybeReserved)) {
+    problems.push(`${label} ${maybeReserved.value}`);
     return Option.none();
   }
   if (!isValidIdentifier(name)) {
@@ -1134,18 +1290,20 @@ const validateOperation = (
 
 const validateResourceType = (
   input: Checked & {
+    readonly kind: string;
     readonly typeName: string;
     readonly type: ResourceTypeDefinition;
     readonly moduleOwners: Map<string, string>;
     readonly permissionsByType: PermissionsByType;
   },
 ): Option.Option<SerializedResourceType> => {
-  const { label, problems, typeName, type, moduleOwners, permissionsByType } = input;
+  const { label, problems, kind, typeName, type, moduleOwners, permissionsByType } = input;
   problems.push(...Option.toArray(resourceTypeNameError(typeName)).map((problem) => `${label} key ${JSON.stringify(typeName)} ${problem}`));
   if (!Predicate.isObject(type)) {
     problems.push(`${label} must be a ResourceTypeDefinition object`);
     return Option.none();
   }
+  if (Record.has(type, "cli") || Record.has(type, "cliName")) problems.push(`${label} must not declare generated CLI names`);
   validateModule({ label, problems, typeName, module: type.module, moduleOwners });
   if (!isNonBlank(type.label)) problems.push(`${label}.label must be a non-empty string`);
   if (!isNonBlank(type.description)) problems.push(`${label}.description must be a non-empty string`);
@@ -1220,20 +1378,34 @@ const validateResourceType = (
   };
   const maybeEvents = validateTypeEvents();
 
-  return Option.map(Option.all({ shapes: maybeShapes, requires: maybeRequires }), ({ shapes, requires }) => ({
-    name: typeName,
-    module: type.module,
-    label: type.label,
-    description: type.description,
-    permissions,
-    permissionCapabilities: maybePermissionCapabilities,
-    requires,
-    ...shapes,
-    idParts: Option.map(maybeIdMetadata, ({ parts }) => parts.map(({ name }) => name)),
-    setup: maybeSetup,
-    operations,
-    events: maybeEvents,
-  }));
+  return Option.map(Option.all({ shapes: maybeShapes, requires: maybeRequires }), ({ shapes, requires }) => {
+    const resource = {
+      name: typeName,
+      module: type.module,
+      label: type.label,
+      description: type.description,
+      permissions,
+      permissionCapabilities: maybePermissionCapabilities,
+      requires,
+      ...shapes,
+      idParts: Option.map(maybeIdMetadata, ({ parts }) => parts.map(({ name }) => name)),
+      setup: maybeSetup,
+      operations,
+      events: maybeEvents,
+    };
+    const actions = actionInputs({ kind, type: resource });
+    for (const action of actions) {
+      if (!isStrictCamelCase(action.name) || UNSAFE_PROPERTY_NAMES.has(action.name)) {
+        problems.push(`${label}.operations.${action.name} must use a safe strict camelCase name`);
+      }
+      for (const argument of argumentNames(action)) {
+        if (!isStrictCamelCase(argument) || UNSAFE_PROPERTY_NAMES.has(argument)) {
+          problems.push(`${label} action "${action.name}" argument ${JSON.stringify(argument)} must use a safe strict camelCase name`);
+        }
+      }
+    }
+    return { ...resource, cli: cliNames({ name: typeName, actions }) };
+  });
 };
 
 /**
@@ -1264,6 +1436,10 @@ export const validateResourceProvider = (input: {
   }
 
   const types = Object.entries(provider.resourceTypes);
+  for (const [name] of types) {
+    if (provider.kind === LEGACY_INFERENCE.kind && name === LEGACY_INFERENCE.name) continue;
+    if (!isStrictCamelCase(name)) problems.push(`resourceTypes.${name} must use strict camelCase`);
+  }
   if (types.length === 0) {
     problems.push(`provider "${provider.kind}" must declare at least one resource type in resourceTypes`);
   }
@@ -1275,7 +1451,9 @@ export const validateResourceProvider = (input: {
   );
   const moduleOwners = new Map<string, string>();
   const resourceTypes = Arr.getSomes(
-    types.map(([typeName, type]) => validateResourceType({ label: `resourceTypes.${typeName}`, problems, typeName, type, moduleOwners, permissionsByType })),
+    types.map(([typeName, type]) =>
+      validateResourceType({ label: `resourceTypes.${typeName}`, problems, kind: provider.kind, typeName, type, moduleOwners, permissionsByType }),
+    ),
   );
   if (problems.length > 0) return Result.fail(problems);
 

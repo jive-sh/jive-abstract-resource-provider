@@ -602,7 +602,7 @@ describe("provider DSL", () => {
         idAfterChanges: () => "unchanged",
         permissions: ["read"],
         requires: { create: "read", get: "read", list: "read", update: "read", remove: "read" },
-        operations: { bad: rawOp({ ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read", ...op }) },
+        operations: { bad: { ...rawOp({ ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read", ...op }), args: {} } },
       });
 
     expect(() => defineWith({ watchable: true })).toThrow('sets watchable, which is only allowed when execution is "query" (got "action")');

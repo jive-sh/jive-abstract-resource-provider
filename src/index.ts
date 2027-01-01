@@ -20,6 +20,16 @@ export {
 } from "./internal/public/ids";
 
 export {
+  isStrictCamelCase,
+  StrictCamelCaseSchema,
+  toCamelCase,
+  toKebabCase,
+  type CamelCase,
+  type KebabCase,
+  type StrictCamelCase,
+} from "./internal/public/cli-names";
+
+export {
   defineProvider,
   defineResourceProvider,
   defineResourceType,
@@ -30,6 +40,7 @@ export {
   operationExecutionOf,
   SETUP_DEFAULTS,
   setupArgValidators,
+  type CliNamesOf,
   type ComponentName,
   type ConnectionApi,
   type ConnectorComponentApi,
@@ -106,6 +117,7 @@ export {
   KindSchema,
   OperationExecutionSchema,
   RESERVED_OPERATION_ARGUMENTS,
+  ResourceCliNamesSchema,
   RESOURCE_PROVIDER_MANIFEST_KEY,
   RESOURCE_PROVIDER_PACKAGE_PREFIX,
   ResourceProviderManifestSchema,
@@ -122,6 +134,7 @@ export {
   SETUP_ACTION,
   STANDARD_CRUD_ACTIONS,
   validateResourceProvider,
+  type ResourceCliNames,
   type ResourceProviderManifest,
   type SerializedEvent,
   type SerializedIdArgument,

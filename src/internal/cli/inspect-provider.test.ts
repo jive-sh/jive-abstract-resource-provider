@@ -63,6 +63,7 @@ export const metrics = defineResourceProvider({
       requires: { create: "write", get: "read", list: "read", update: "write", remove: "write" },
       operations: {
         query: { ...OPERATION_DEFAULTS, args: { from: v.number(), to: v.number() }, returns: v.array(v.number()), requires: "read" },
+        ingestBatch: { ...OPERATION_DEFAULTS, args: { sampleCount: v.number() }, returns: v.null(), requires: "write" },
       },
     }),
   },
@@ -73,11 +74,14 @@ export const metrics = defineResourceProvider({
     const manifest = await runFs(inspectBuiltProvider({ rootDir: dir, packageName: "jive-resource-provider-metrics", maybeConfiguredKind: Option.none() }));
     expect(manifest.kind).toBe("metrics");
     expect(manifest.exportName).toBe("metrics");
-    expect(manifest.resourceTypes.map(({ operations }) => operations.map(({ name }) => name))).toEqual([["query"]]);
+    expect(manifest.resourceTypes.map(({ operations }) => operations.map(({ name }) => name))).toEqual([["query", "ingestBatch"]]);
 
     await runFs(writeResourceProviderManifest({ rootDir: dir, manifest }));
     const published = await runFs(readPublishedResourceProviderManifest(dir));
     expect(published).toEqual(manifest);
+    expect(published.resourceTypes).toMatchObject([
+      { name: "series", cli: { actions: { ingestBatch: { name: "ingest-batch", args: { id: "id", sampleCount: "sample-count" } } } } },
+    ]);
     await runFs(verifyBuiltManifestMatches({ rootDir: dir, expected: manifest }));
   });
 
