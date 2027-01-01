@@ -82,7 +82,7 @@ export const segmentedId = <const Part extends string>(format: SegmentedIdInput<
     const written = format.parts.map(({ name }) => parts[name]).join("/");
     const parsed: ParsedId<Part> = {
       id: format.ignoresCase ? written.toLowerCase() : written,
-      reach: parts[format.reach].toLowerCase(),
+      reach: format.ignoresCase ? parts[format.reach].toLowerCase() : parts[format.reach],
       parts,
     };
     return isSafeId(parsed) ? Option.some(parsed) : Option.none();
