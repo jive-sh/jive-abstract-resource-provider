@@ -592,11 +592,11 @@ type Operation<Execution extends OperationExecution, Args, Result, Watchable ext
 type OperationExecutionOf<Op> = Op extends { readonly execution: infer Execution extends OperationExecution } ? Execution : "action";
 type WatchableOf<Op> = Op extends { readonly execution: "query"; readonly watchable: infer Watchable extends boolean } ? Watchable : false;
 
-type SetupOperation<Setup extends SetupDefinition> = [Setup] extends [never]
+type SetupEntry<Setup extends SetupDefinition> = SetupDefinition extends Setup
   ? Record<never, never>
-  : SetupDefinition extends Setup
-    ? Record<never, never>
-    : { setup: Operation<"action", BoundArgs<{ id: string } & SetupArgs<Setup>>, Infer<Setup["returns"]> | Infer<typeof refused>> };
+  : { setup: Operation<"action", BoundArgs<{ id: string } & SetupArgs<Setup>>, Infer<Setup["returns"]> | Infer<typeof refused>> };
+
+type SetupOperation<Setup extends SetupDefinition> = [Setup] extends [never] ? Record<never, never> : SetupEntry<Setup>;
 
 type CrudOperations<Type extends ResourceTypeDefinition> = {
   create: Operation<"action", BoundArgs<{ spec: Infer<Type["spec"]> }>, Ensured<Type>>;
@@ -645,10 +645,12 @@ export type ConnectionOperations = {
   >;
 };
 
-type ConvexReference<Op, Name extends ComponentName> = Op extends Operation<infer Execution, infer Args extends DefaultFunctionArgs, infer Result, boolean>
-  ? Execution extends OperationExecution
-    ? FunctionReference<Execution, "internal", Args, Result, Name>
-    : never
+type ConvexFn<E, Args extends DefaultFunctionArgs, R, Name extends ComponentName> = E extends OperationExecution
+  ? FunctionReference<E, "internal", Args, R, Name>
+  : never;
+
+type ConvexReference<Op, Name extends ComponentName> = Op extends Operation<infer E, infer Args extends DefaultFunctionArgs, infer R, boolean>
+  ? ConvexFn<E, Args, R, Name>
   : never;
 
 type ConvexModule<Operations, Name extends ComponentName> = { [Key in keyof Operations]: ConvexReference<Operations[Key], Name> };
@@ -682,10 +684,11 @@ type WorkerArgs<Args> = Omit<Args, keyof ConnectionBinding> & Forbidden<"caller"
 
 type BoundContext<Context> = Context & { readonly connection: Option.Some<Connection> };
 
+type ContextBoundDispatch<Context, Args, Mapping> = [context: BoundContext<Context>, args: WorkerArgs<Args> & Forbidden<"connection">, mapping: Mapping];
+type ArgsBoundDispatch<Context, Args, Mapping> = [context: Context, args: WorkerArgs<Args> & Pick<ConnectionBinding, "connection">, mapping: Mapping];
+
 // The dispatcher accepts the connection from either source and checks equality when both are present.
-type DispatchParameters<Context, Args, Mapping> =
-  | [context: BoundContext<Context>, args: WorkerArgs<Args> & Forbidden<"connection">, mapping: Mapping]
-  | [context: Context, args: WorkerArgs<Args> & Pick<ConnectionBinding, "connection">, mapping: Mapping];
+type DispatchParameters<Context, Args, Mapping> = ContextBoundDispatch<Context, Args, Mapping> | ArgsBoundDispatch<Context, Args, Mapping>;
 
 type ValidatedOutcome<Outcome, Result> = Outcome extends { readonly status: "ok" }
   ? Omit<Outcome, "result"> & { readonly result: Exclude<Result, Infer<typeof refused>> }
@@ -701,10 +704,10 @@ type WorkerCaseRecord<Dispatcher extends WorkerDispatcher, Target, Execution, Ar
   readonly outcome: ValidatedOutcome<Awaited<ReturnType<Dispatcher["dispatch"]>>, Result>;
 };
 
-type WorkerCase<Dispatcher extends WorkerDispatcher, Target, Op> = Op extends Operation<infer Execution, infer Args, infer Result, infer Watchable>
-  ? [Args] extends [never]
-    ? never
-    : WorkerCaseRecord<Dispatcher, Target, Execution, Args, Result, Watchable>
+type WorkerCaseForArgs<D extends WorkerDispatcher, Target, E, Args, R, W> = [Args] extends [never] ? never : WorkerCaseRecord<D, Target, E, Args, R, W>;
+
+type WorkerCase<D extends WorkerDispatcher, Target, Op> = Op extends Operation<infer E, infer Args, infer R, infer W>
+  ? WorkerCaseForArgs<D, Target, E, Args, R, W>
   : never;
 
 type ResourceTarget<Resource extends string, Key extends string> = { readonly kind: "resource"; readonly resourceType: Resource; readonly operation: Key };
