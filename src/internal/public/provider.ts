@@ -615,6 +615,8 @@ export type ResourceOperations<Type extends ResourceTypeDefinition> = {
   >;
 } & SetupOperation<SetupOf<Type>>;
 
+type ConnectedOrganization = { status: "connected"; connection: Connection };
+
 /** The connector checks the organization's access to the connection. The organization owns caller permissions. */
 export type ConnectionOperations = {
   connect: Operation<
@@ -625,7 +627,7 @@ export type ConnectionOperations = {
   request: Operation<"query", Infer<typeof requestArguments>, Infer<typeof credentialRequest> | Infer<typeof refused>>;
   status: Operation<"query", ConnectionBinding, Infer<typeof connectionStatus> | Infer<typeof missing>>;
   disconnect: Operation<"action", Infer<typeof disconnectArguments>, Infer<typeof disconnected> | Infer<typeof refused> | Infer<typeof missing>>;
-  ofOrganization: Operation<"query", { organization: string }, { status: "connected"; connection: Connection } | Infer<typeof missing> | Infer<typeof refused>>;
+  ofOrganization: Operation<"query", { organization: string }, ConnectedOrganization | Infer<typeof missing> | Infer<typeof refused>>;
   forOrganization: Operation<"query", { organization: string }, Array<Infer<typeof organizationConnection>>>;
   types: Operation<"query", Infer<typeof noArguments>, Array<{ provider: string; type: string; permissions: Array<string> }>>;
   /** This sealed connection is for import into another connector component of the same server. */
@@ -645,9 +647,7 @@ type ConvexReference<Op, Name extends ComponentName> = Op extends Operation<infe
     : never
   : never;
 
-type ConvexModule<Operations, Name extends ComponentName> = {
-  [Key in keyof Operations]: ConvexReference<Operations[Key], Name>;
-};
+type ConvexModule<Operations, Name extends ComponentName> = { [Key in keyof Operations]: ConvexReference<Operations[Key], Name> };
 
 export type ResourceTypeApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = ConvexModule<ResourceOperations<Type>, Name>;
 export type ConnectionApi<Name extends ComponentName> = ConvexModule<ConnectionOperations, Name>;
@@ -687,24 +687,24 @@ type ValidatedOutcome<Outcome, Result> = Outcome extends { readonly status: "ok"
 
 type DispatchContext<Dispatcher extends WorkerDispatcher, Target> = Parameters<Dispatcher["dispatch"]>[0] & { readonly target: Target };
 
+type WorkerCaseRecord<Dispatcher extends WorkerDispatcher, Target, Execution, Args, Result, Watchable> = {
+  readonly target: Target;
+  readonly execution: Execution;
+  readonly watchable: Watchable;
+  readonly parameters: DispatchParameters<DispatchContext<Dispatcher, Target>, Args, Parameters<Dispatcher["dispatch"]>[2]>;
+  readonly outcome: ValidatedOutcome<Awaited<ReturnType<Dispatcher["dispatch"]>>, Result>;
+};
+
 type WorkerCase<Dispatcher extends WorkerDispatcher, Target, Op> = Op extends Operation<infer Execution, infer Args, infer Result, infer Watchable>
   ? [Args] extends [never]
     ? never
-    : {
-        readonly target: Target;
-        readonly execution: Execution;
-        readonly watchable: Watchable;
-        readonly parameters: DispatchParameters<DispatchContext<Dispatcher, Target>, Args, Parameters<Dispatcher["dispatch"]>[2]>;
-        readonly outcome: ValidatedOutcome<Awaited<ReturnType<Dispatcher["dispatch"]>>, Result>;
-      }
+    : WorkerCaseRecord<Dispatcher, Target, Execution, Args, Result, Watchable>
   : never;
 
+type ResourceTarget<Resource extends string, Key extends string> = { readonly kind: "resource"; readonly resourceType: Resource; readonly operation: Key };
+
 type WorkerResourceCases<Dispatcher extends WorkerDispatcher, Resource extends string, Operations> = {
-  [Key in keyof Operations & string]: WorkerCase<
-    Dispatcher,
-    { readonly kind: "resource"; readonly resourceType: Resource; readonly operation: Key },
-    Operations[Key]
-  >;
+  [Key in keyof Operations & string]: WorkerCase<Dispatcher, ResourceTarget<Resource, Key>, Operations[Key]>;
 }[keyof Operations & string];
 
 type WorkerResourceModules<Types, Dispatcher extends WorkerDispatcher> = {
@@ -717,11 +717,10 @@ type WorkerCases<Types, Dispatcher extends WorkerDispatcher> =
   | WorkerCase<Dispatcher, { readonly kind: "connection"; readonly action: "issue" }, ConnectionOperations["issue"]>
   | WorkerResourceModules<Types, Dispatcher>;
 
+type ProviderTuple = ReadonlyArray<ResourceProviderDefinition>;
+
 /** Select a case by target. Its outcome describes a validated result, while raw dispatch still returns the gateway's own type. */
-export type WorkerInvocation<Providers extends ReadonlyArray<ResourceProviderDefinition>, Dispatcher extends WorkerDispatcher> = WorkerCases<
-  TypesOf<Providers>,
-  Dispatcher
->;
+export type WorkerInvocation<Providers extends ProviderTuple, Dispatcher extends WorkerDispatcher> = WorkerCases<TypesOf<Providers>, Dispatcher>;
 
 type Unmounted = Exclude<ComponentName, string>;
 type RuntimeFor<Name extends ComponentName> = "convex" | ([Unmounted] extends [Name] ? WorkerDispatcher : never);
