@@ -606,14 +606,14 @@ export type ResourceOperations<Type extends ResourceTypeDefinition> = {
   update: Operation<"action", BoundArgs<{ id: string; changes: Infer<Type["changes"]> }>, Ensured<Type> | Infer<typeof missing>>;
   remove: Operation<"action", BoundArgs<{ id: string }>, { status: "removed" } | Infer<typeof missing> | Infer<typeof personNeeded> | Infer<typeof refused>>;
   resolve: Operation<"action", BoundArgs<{ name: string }>, { status: "resolved"; immutableId: string } | { status: "not_found" } | Infer<typeof refused>>;
-} & SetupOperation<SetupOf<Type>> & {
+} & {
   [Key in keyof Type["operations"]]: Operation<
     OperationExecutionOf<Type["operations"][Key]>,
     BoundArgs<{ id: string } & OperationArgs<Type["operations"][Key]>>,
     Infer<Type["operations"][Key]["returns"]> | Infer<typeof refused>,
     WatchableOf<Type["operations"][Key]>
   >;
-};
+} & SetupOperation<SetupOf<Type>>;
 
 /** The connector checks the organization's access to the connection. The organization owns caller permissions. */
 export type ConnectionOperations = {
@@ -685,6 +685,8 @@ type ValidatedOutcome<Outcome, Result> = Outcome extends { readonly status: "ok"
   ? Omit<Outcome, "result"> & { readonly result: Exclude<Result, Infer<typeof refused>> }
   : Outcome;
 
+type DispatchContext<Dispatcher extends WorkerDispatcher, Target> = Parameters<Dispatcher["dispatch"]>[0] & { readonly target: Target };
+
 type WorkerCase<Dispatcher extends WorkerDispatcher, Target, Op> = Op extends Operation<infer Execution, infer Args, infer Result, infer Watchable>
   ? [Args] extends [never]
     ? never
@@ -692,11 +694,7 @@ type WorkerCase<Dispatcher extends WorkerDispatcher, Target, Op> = Op extends Op
         readonly target: Target;
         readonly execution: Execution;
         readonly watchable: Watchable;
-        readonly parameters: DispatchParameters<
-          Parameters<Dispatcher["dispatch"]>[0] & { readonly target: Target },
-          Args,
-          Parameters<Dispatcher["dispatch"]>[2]
-        >;
+        readonly parameters: DispatchParameters<DispatchContext<Dispatcher, Target>, Args, Parameters<Dispatcher["dispatch"]>[2]>;
         readonly outcome: ValidatedOutcome<Awaited<ReturnType<Dispatcher["dispatch"]>>, Result>;
       }
   : never;
@@ -709,13 +707,15 @@ type WorkerResourceCases<Dispatcher extends WorkerDispatcher, Resource extends s
   >;
 }[keyof Operations & string];
 
+type WorkerResourceModules<Types, Dispatcher extends WorkerDispatcher> = {
+  [Resource in keyof Types & string]: Types[Resource] extends ResourceTypeDefinition
+    ? WorkerResourceCases<Dispatcher, Resource, ResourceOperations<Types[Resource]>>
+    : never;
+}[keyof Types & string];
+
 type WorkerCases<Types, Dispatcher extends WorkerDispatcher> =
   | WorkerCase<Dispatcher, { readonly kind: "connection"; readonly action: "issue" }, ConnectionOperations["issue"]>
-  | {
-      [Resource in keyof Types & string]: Types[Resource] extends ResourceTypeDefinition
-        ? WorkerResourceCases<Dispatcher, Resource, ResourceOperations<Types[Resource]>>
-        : never;
-    }[keyof Types & string];
+  | WorkerResourceModules<Types, Dispatcher>;
 
 /** Select a case by target. Its outcome describes a validated result, while raw dispatch still returns the gateway's own type. */
 export type WorkerInvocation<Providers extends ReadonlyArray<ResourceProviderDefinition>, Dispatcher extends WorkerDispatcher> = WorkerCases<
