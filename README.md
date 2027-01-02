@@ -9,7 +9,7 @@ one kind of external system, and `jive-connector-<system>` packages implement it
 | --- | --- |
 | `jive-abstract-resource-provider` | The shared provider DSL, wire validators, contract validator, published manifest schema, and `jive-resource-provider` CLI |
 | `jive-resource-provider-<kind>` | One ecosystem resource provider interface (e.g. `jive-resource-provider-observability`), scaffolded with `jive create resource provider` |
-| `jive-connector-<system>` | A Convex component implementing one or more resource providers for a concrete external system |
+| `jive-connector-<system>` | Implements one or more resource providers for a concrete system. The provider types support Convex components and Worker dispatch. |
 
 ## Creating a resource provider
 
@@ -31,8 +31,8 @@ can import it directly.
 
 - **Provider DSL**: `defineResourceProvider` (and alias `defineProvider`), `defineResourceType`, `OPERATION_DEFAULTS`, `SETUP_DEFAULTS`, `getResourceType`, `isValidEventName`, `operationExecutionOf`, `isWatchableOperation`, `setupArgValidators`
 - **ID formats**: `segmentedId`, `segmentedIdWithExample`, `isSafeId`, `getSegmentedIdMetadata`, `getSegmentedIdExample`, and types `IdFormat`, `IdPart`, `ParsedId`, `SegmentedIdInput`, `SegmentedIdMetadata`
-- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `PermissionCapabilities`, `EventDefinition`, `EventNamesOf`, `EventPayloadOf`, `ResourceEvent`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationExecution`, `OperationArgs`, `Shape`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
-- **Shared wire validators**: `connection`, `caller`, `grant`, `job`, `resourceTypeRef`, `resourceRef`, `resourceRefOf`, `resourceEventValidator`, `eventSchemaValidator`, `serializedEvent`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
+- **Contract types**: `ResourceProviderDefinition` (and alias `ProviderDefinition`), `ResourceTypeDefinition`, `PermissionCapabilities`, `EventDefinition`, `EventNamesOf`, `EventPayloadOf`, `ResourceEvent`, `SetupDefinition`, `SetupResourceArgument`, `SetupArgs`, `ResourceRef`, `ResourceRefOf`, `OperationDefinition`, `OperationExecution`, `OperationArgs`, `Shape`, `ResourceOperations`, `ConnectionOperations`, `WorkerInvocation`, `ResourceTypeApi`, `ConnectionApi`, `ProviderComponentApi`, `ConnectorComponentApi`, `ComponentName`, `TypesOf`, `ResourceTypeRef`
+- **Shared wire validators**: `connection`, `grant`, `job`, `resourceTypeRef`, `resourceRef`, `resourceRefOf`, `resourceEventValidator`, `eventSchemaValidator`, `serializedEvent`, `systemRequest`, `credentialRequest`, `exportedConnection`, `importedConnection`, `missing`, `refused`, `personNeeded`, `passkeyApproval`, `connected`, `issued`, `unavailable`, `disconnected`, `ensuredOf`, `listedOf`
 - **Manifest & validation**: `RESOURCE_PROVIDER_MANIFEST_KEY`, `RESOURCE_PROVIDER_PACKAGE_PREFIX`, `STANDARD_CRUD_ACTIONS`, `SETUP_ACTION`, `RESERVED_OPERATION_ARGUMENTS`, `KindSchema`, `OperationExecutionSchema`, `IdentifierSchema`, `ArgumentNameSchema`, `ResourceTypeNameSchema`, `EventNameSchema`, `isValidArgumentName`, `isValidResourceTypeName`, `isValidEventName`, `ResourceProviderManifestSchema`, `SerializedResourceTypeSchema`, `SerializedSetupSchema`, `SerializedResourceArgumentSchema`, `SerializedOperationSchema`, `SerializedIdArgumentSchema`, `SerializedEventSchema`, `SerializedValidatorSchema`, `SerializedObjectFieldSchema`, `serializeValidator`, `serializeSetup`, `serializeEvent`, `serializeEvents`, `validateResourceProvider`, `extractResourceProviderManifest`, `expectedKindForPackageName`
 
 ```ts
@@ -86,6 +86,62 @@ export const observability = defineResourceProvider({
 export type ObservabilityComponentApi<Name extends ComponentName = ComponentName> = ProviderComponentApi<typeof observability, Name>;
 ```
 
+### Invoking the same operation on Convex and Workers
+
+For the monitor above, Convex uses the module name `monitors`. A Worker uses the resource key `monitor`.
+Both derive the argument `until` and the result `{ status: "muted" }` from the same declaration.
+
+```ts
+import type { GenericActionCtx, GenericDataModel } from "convex/server";
+import { Option } from "effect";
+import type { ComponentName, ConnectorComponentApi, WorkerInvocation } from "jive-abstract-resource-provider";
+
+type Providers = readonly [typeof observability];
+
+function muteInConvex(ctx: GenericActionCtx<GenericDataModel>, api: ConnectorComponentApi<Providers, "alerts">) {
+  return ctx.runAction(api.monitors.mute, {
+    connection: "alerts-1", organization: "acme", id: "ops/cpu", until: 1800000000000,
+  });
+}
+
+// Use the dispatcher, authenticated context and mapping from the connector gateway.
+type Dispatcher = typeof dispatcher;
+type Worker = ConnectorComponentApi<Providers, ComponentName, Dispatcher>;
+type Mute = Extract<WorkerInvocation<Providers, Dispatcher>, { target: { resourceType: "monitor"; operation: "mute" } }>;
+type ValidatedMuteOutcome = Mute["outcome"];
+
+const worker: Worker = dispatcher;
+if (Option.isSome(context.connection)) {
+  const target = { kind: "resource", resourceType: "monitor", operation: "mute" } as const;
+  const outcome = await worker.dispatch(
+    { ...context, connection: context.connection, target },
+    { id: "ops/cpu", until: 1800000000000 },
+    mapping,
+  );
+  // On success, validate outcome.result against observability.resourceTypes.monitor.operations.mute.returns.
+}
+```
+
+`ResourceOperations<Type>` and `ConnectionOperations` describe each operation's bound `args`, `result`, `execution`
+and `watchable` metadata. `ResourceTypeApi` and `ConnectionApi` project these into internal Convex references.
+`ProviderComponentApi` takes one provider and `ConnectorComponentApi` takes a tuple of providers. Both default to
+Convex and accept the mount name as their second argument. Pass `ComponentName` for the mount and the dispatcher's
+type as the third argument for a Worker. Execution and watchability describe the declaration. Worker dispatch
+does not start a Convex transaction or subscription.
+
+The Worker projection covers CRUD, `resolve`, declared `setup`, custom operations and `connection.issue`.
+The gateway supplies the organization UUID in the context and the organization slug in the mapping. Supply the
+connection in the context or in the arguments. If both specify a connection, the dispatcher checks that they agree.
+For `connection.issue`, the operation arguments are `grant` and `job`.
+
+`WorkerInvocation` pairs each target with its three dispatch parameters and the outcome after validation.
+Raw dispatch keeps the gateway's return type. A successful result is `unknown` until validated. A refusal has
+its own `refused` outcome. The `failed` outcome and side effects retain their gateway types.
+
+The connector owns discovery. Worker `connection.types` returns `resourceType`, `label` and `description`
+alongside `provider` and `permissions`. Convex `connection.types` returns `provider`, `type` and `permissions`.
+Use the connector's own API for discovery and other connector-specific calls.
+
 ### Operation execution kinds (`execution` and `watchable`)
 
 By default, a custom operation in `operations` executes as a Convex `action` (matching external-API connectors that unwrap a sealed credential and issue HTTPS requests). Convex-native resource providers such as `workpool` can declare `execution` and `watchable` on an `OperationDefinition` so connectors compile the operation directly as a Convex `mutation` or `query`:
@@ -114,12 +170,24 @@ operations: {
 - `watchable`: `boolean`. Defaults to `false`. Allowed **only** when `execution` is `"query"` — setting `watchable` on an `"action"`, `"mutation"`, or omitted-`execution` operation is rejected by TypeScript, at definition time in `defineResourceType`, and during contract validation (`validateResourceProvider` / `jive-resource-provider cicd build`).
 - In the published `jive.resourceProvider` manifest, `execution` is emitted only when non-default (`"mutation"` or `"query"`), and `watchable` is emitted only when `true`. Decoded via `ResourceProviderManifestSchema`, both fields are `Option` values (`Option.none()` for defaults).
 
-### Grants pinned to a resource's immutable id (`pinnedPermissions`)
+### Organization authorization and resource IDs
 
-A resource type may name the permissions whose grants an organization pins to the resource's immutable id (0.11.0). When an
-organization binds a workflow's resource with that id, the workflow platform pins the grants of exactly these
-permissions to it and leaves the grants of the type's other permissions on the name. A connector of the type then acts
-under a pinned grant only on that resource, and never on another that is later given its name.
+The organization authenticates the caller and checks permission before invoking a connector. For Convex, it passes
+`connection` and `organization` in the arguments. For Workers, the gateway supplies the trusted context and mapping
+described above. The connector checks that the organization can use the connection, that the resource type is enabled
+and that the target is within reach. Calls carry no `caller` argument, and `ConnectionApi` has no `allow` mutation.
+
+Every resource type exposes `resolve({ connection, organization, name })`. For example, the organization can resolve
+`"acme/site"` and use the returned `immutableId` as `id` in `get({ connection, organization, id })`. The possible
+results are `{ status: "resolved", immutableId }`, `{ status: "not_found" }` and `{ status: "refused", reason }`.
+
+For a job credential, the organization calls `connection.issue({ connection, organization, grant, job })` with one
+authorized grant containing `resourceType`, `instance` and `permission`.
+
+### Permissions pinned to an immutable ID (`pinnedPermissions`)
+
+The organization binds the permissions listed in `pinnedPermissions` to a resource's immutable ID. If another
+resource later takes the same name, it does not inherit those permissions.
 
 ```ts
 repository: defineResourceType({
@@ -130,8 +198,6 @@ repository: defineResourceType({
 }),
 ```
 
-- Every connector of the type compares the pin with the resource it acts on. A read under an unpinned grant still works,
-  so a call that sends no pin keeps working.
 - `pinnedPermissions` names only the type's own `permissions`, each once; the build refuses any other list. A type that leaves
   it out pins none, and `defineResourceType` gives it `[]`.
 - It isn't part of the published `jive.resourceProvider` manifest.
@@ -248,9 +314,8 @@ defineResourceType({
 `write` and `idAfterChanges` get the parts of the ids by name (`parts.project`), typed from the formats in `id`, so a part the
 format doesn't have fails to compile.
 
-What a connector's functions take and answer crosses Convex, which carries `null` and missing fields and loses an
-`Option`. So validators keep `v.null()` and `v.optional(…)`, and the types read from them say so. Code turns such a field into
-an `Option` where it reads it: `Option.fromUndefinedOr(changes.name)`.
+Convex arguments and results use `null` and missing fields for optional values. Validators keep `v.null()` and
+`v.optional(…)`. Convert a field to an `Option` where you read it, for example with `Option.fromUndefinedOr(changes.name)`.
 
 ## Package manifest rules
 
@@ -302,7 +367,7 @@ Both `build` and `audit` load the built main entry and fail on any violation of:
 1. **Single export (or unique strict-superset variant)**: `src/index.ts` must export at least one `ResourceProviderDefinition`, and every exported `ResourceProviderDefinition` must pass full contract validation under a valid non-reserved JavaScript identifier and match the package's required `kind`. Packages normally export one provider; multiple exports are allowed only when one unique strict-superset export's `resourceTypes` keys strictly include every other export's keys and all overlapping serialized `resourceTypes` match identically (for example, a base `backendHost` `{ server }` alongside `backendHostWithDeployments` `{ server, deployment }`), in which case `jive.resourceProvider` is emitted from that superset export. Disjoint exports, identical-key duplicates, conflicting overlapping definitions, and differing `kind` values fail validation.
 2. **Name and kind alignment**: `provider.kind` must be lowercase kebab-case and match the package name (`jive-resource-provider-<kind>` or org-scoped name / `jive.provider.kind`).
 3. **Valid resource type names and unique modules**. A `resourceTypes` key can be a JavaScript identifier (including keywords like `"package"`) or a lowercase kebab-case name starting with a letter, like `"generative-inference"`. Use the exact key in `setup.resourceArguments` and operation `idArguments`. The names `__proto__`, `constructor` and `prototype` are reserved. Each `module` and custom operation name must be a non-reserved JavaScript identifier. Module names must be unique and cannot be `"connection"`.
-4. **No CRUD, `setup`, or reserved-argument collisions**: no `operations` key may collide with `create`, `get`, `list`, `update`, `remove`, or `setup`, and no operation or `setup` argument may collide with reserved call arguments (`id`, `parts`, `connection`, `caller`, `token`, `ctx`, `immutableIds`, `maybeImmutableIds`, `changes`, `parent`, or `spec` unless `authorizeOn: "createdIn"`), Object prototype property names (`__proto__`, `constructor`, `prototype`), or another argument of the same `setup` contract. Every operation says what its `id` names in `authorizeOn` and which arguments are ids in `idArguments` (`OPERATION_DEFAULTS` sets a resource and none); every `setup` contract sets `authorizeOn`, `resourceArguments`, `args`, `requires`, and a required `returns` validator (`SETUP_DEFAULTS` sets `"resource"` and `{}`). A field neither has is refused: an old name such as `authorizeAt`, or a typo, would otherwise leave the default in place.
+4. **Reserved actions and arguments**. Custom operations cannot use the names `create`, `get`, `list`, `update`, `remove`, `resolve` or `setup`. Operation and setup arguments cannot use `id`, `parts`, `connection`, `organization`, `caller`, `token`, `ctx`, `immutableIds`, `maybeImmutableIds`, `changes`, `parent`, `__proto__`, `constructor` or `prototype`. An operation or setup may use `spec` in `args` only with `authorizeOn: "createdIn"`. A linked resource argument cannot use `spec`. Setup argument names must be unique across `args` and `resourceArguments`. Each operation declares what its `id` names in `authorizeOn` and lists other IDs in `idArguments`. The defaults are `"resource"` and an empty list. Each setup contract declares `authorizeOn`, `resourceArguments`, `args`, `requires` and a `returns` validator. Validation rejects unknown fields so an old name such as `authorizeAt` cannot silently leave the default in place.
 5. **Permission completeness and cross-resource references**: every permission named in CRUD `requires`, `setup.requires`, operation `requires`, operation `idArguments`, and `pinnedPermissions` must exist in the target resource type's `permissions`. When a resource type declares non-empty `permissionCapabilities`, every key must be a declared permission (no unknown or prototype keys), every declared permission must be covered, and each entry must be a non-empty array of non-blank strings. Every `setup.resourceArguments` entry must reference a valid lowercase kebab-case `provider` kind and a valid `resourceType` key.
 6. **ID safety and round-tripping**: `id` (and distinct `createdIn.id` / `listedIn.id` formats) must reject unsafe characters (`*`, `..`, `.`, `?`, `#`, `%`, `\`, whitespace, control characters, non-ASCII, empty segments) and round-trip `fromParts` and `parseId` cleanly under `isSafeId`. A `segmentedId` is checked with each of those in place of each of its parts, on an id made of samples that fit its patterns. A part no sample fits, such as one with a fixed prefix, fails the build by name, since nothing would show what it lets through: define that id with `segmentedIdWithExample({ parts, ignoresCase, reach, example })`, whose `example` gives a valid text for each part.
 

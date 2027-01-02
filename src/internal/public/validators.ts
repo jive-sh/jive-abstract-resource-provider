@@ -7,12 +7,6 @@ import type { Shape } from "./provider";
 export const connection = v.string();
 
 /**
- * Who asks, as the installing app verified it: the holder of the grant a call needs (a code repository's deploy job, a
- * workflow, a person's session), and the organization it acts for, which must be the connection's.
- */
-export const caller = v.object({ holder: v.string(), organization: v.string() });
-
-/**
  * What a holder may do: one permission on one resource of a type, or on every resource of that type the connection
  * reaches (`instance: "*"`). `immutableId` is the system's own lasting id of that resource, where it has one: the
  * grant then holds for that resource only, and not for another that later has its name.
@@ -186,7 +180,6 @@ export const serializedEvent = eventSchemaValidator;
 const account = v.object({ id: v.string(), name: v.string() });
 const expiresAt = v.union(v.number(), v.null());
 export const noArguments = v.object({});
-export const nothing = v.null();
 export const requestArguments = v.object({
   requested: v.array(resourceTypeRef),
   replacing: v.optional(v.object({ connection, organization: v.string() })),

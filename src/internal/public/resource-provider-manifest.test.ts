@@ -411,8 +411,10 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
     },
     {
       name: "arguments every call has",
-      exported: withOperation({ args: { id: v.string(), token: v.string(), spec: v.object({}), mine: v.string() } }),
-      problems: ["id", "token", "spec"].map((argument) => `${P}.operations.ping.args.${argument} collides with reserved call argument "${argument}"`),
+      exported: withOperation({ args: { id: v.string(), organization: v.string(), token: v.string(), spec: v.object({}), mine: v.string() } }),
+      problems: ["id", "organization", "token", "spec"].map(
+        (argument) => `${P}.operations.ping.args.${argument} collides with reserved call argument "${argument}"`,
+      ),
     },
     {
       name: "arguments and an answer that are no validators",
@@ -462,6 +464,11 @@ describe("extractResourceProviderManifest & validateResourceProvider", () => {
   test.each(["create", "get", "list", "update", "remove"])("fails when an operation collides with CRUD action %s", (action) => {
     const colliding = withProject({ operations: { [action]: { ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read" } } });
     expect(extract({ observability: colliding })).toEqual(Result.fail([`${P}.operations.${action} collides with standard CRUD action "${action}"`]));
+  });
+
+  test("a custom operation cannot replace the standard resolve action", () => {
+    const colliding = withProject({ operations: { resolve: { ...OPERATION_DEFAULTS, args: {}, returns: v.null(), requires: "read" } } });
+    expect(extract({ observability: colliding })).toEqual(Result.fail([`${P}.operations.resolve collides with standard action "resolve"`]));
   });
 
   test("a type that pins some of its permissions publishes what one that pins none does", () => {
@@ -1144,7 +1151,8 @@ describe("cross-resource setup contracts", () => {
     }
 
     // Reserved, invalid, and prototype argument names in resourceArguments
-    for (const badArg of ["", "my-arg", "1arg", "class", "package", "id", "connection", "caller", "spec", "__proto__", "constructor", "prototype"]) {
+    const reserved = ["id", "connection", "organization", "caller", "spec"];
+    for (const badArg of ["", "my-arg", "1arg", "class", "package", ...reserved, "__proto__", "constructor", "prototype"]) {
       const res = validate(
         Option.some({
           ...SETUP_DEFAULTS,
@@ -1197,7 +1205,7 @@ describe("cross-resource setup contracts", () => {
     expect(Option.getOrThrow(Result.getFailure(argCollision)).join("\n")).toContain("collides with resourceTypes.package.setup.resourceArguments.repository");
 
     // Reserved & prototype keys in setup.args (using Object.fromEntries so __proto__ is an own enumerable property)
-    for (const badExtraArg of ["id", "connection", "spec", "class", "__proto__", "constructor", "prototype", "bad-name"]) {
+    for (const badExtraArg of [...reserved, "class", "__proto__", "constructor", "prototype", "bad-name"]) {
       const res = validate(
         Option.some({
           ...SETUP_DEFAULTS,
