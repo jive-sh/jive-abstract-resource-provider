@@ -720,9 +720,9 @@ type WorkerResourceModuleMap<Types, D extends WorkerDispatcher> = {
 
 type WorkerResourceModules<Types, D extends WorkerDispatcher> = WorkerResourceModuleMap<Types, D>[keyof Types & string];
 
-type WorkerCases<Types, Dispatcher extends WorkerDispatcher> =
-  | WorkerCase<Dispatcher, { readonly kind: "connection"; readonly action: "issue" }, ConnectionOperations["issue"]>
-  | WorkerResourceModules<Types, Dispatcher>;
+type IssueTarget = { readonly kind: "connection"; readonly action: "issue" };
+
+type WorkerCases<Types, D extends WorkerDispatcher> = WorkerCase<D, IssueTarget, ConnectionOperations["issue"]> | WorkerResourceModules<Types, D>;
 
 type ProviderTuple = ReadonlyArray<ResourceProviderDefinition>;
 
