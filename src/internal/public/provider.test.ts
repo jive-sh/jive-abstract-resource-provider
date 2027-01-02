@@ -395,7 +395,17 @@ describe("provider DSL", () => {
         }
         return true;
       }
-      default:
+      case "null":
+      case "number":
+      case "bigint":
+      case "commitTs":
+      case "boolean":
+      case "bytes":
+      case "any":
+      case "id":
+      case "array":
+      case "union":
+      case "function":
         return false;
     }
   };
