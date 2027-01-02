@@ -3,9 +3,9 @@ import { v, type GenericValidator, type Infer, type ObjectType, type PropertyVal
 import { Option, Predicate, Record } from "effect";
 import type { JSON_ONLY_INPUT, KebabCase, LEGACY_INFERENCE, StrictCamelCase } from "./cli-names";
 import type { IdFormat, ParsedId } from "./ids";
+import type { ComponentApi, RuntimeFor, WorkerInvocation } from "./worker-contract";
 import {
   resourceRefOf,
-  type caller,
   type connected,
   type connection,
   type connectionStatus,
@@ -21,7 +21,6 @@ import {
   type listedOf,
   type missing,
   type noArguments,
-  type nothing,
   type organizationConnection,
   type personNeeded,
   type refused,
@@ -98,7 +97,7 @@ export interface ResourceTypeDefinition<
   readonly resource: Resource;
   readonly changes: Changes;
   readonly parent: Parent;
-  /** How an id is written, as a grant and every call name it: "acme/site" for a repository. */
+  /** The resource name format used by `resolve`, for example "acme/site" for a repository. */
   readonly id: IdFormat<IdParts>;
   /**
    * What `create` is decided on: the id the resource will have, or the one it is made in where it has none before it
@@ -129,11 +128,8 @@ export interface ResourceTypeDefinition<
   /** The permissions a grant may name. */
   readonly permissions: ReadonlyArray<Permission>;
   /**
-   * The permissions whose grants an organization pins to the resource's immutable id when it binds one: the connector
-   * then acts under such a grant only on that resource, and not on another that later has its name. Every connector of
-   * the type compares the pin. A grant of any other permission stays on the name, so a call that sends no pin still
-   * works under it. Empty for a type whose grants are never pinned; a type a provider defined before 0.11.0 has no such
-   * field, which pins none either.
+   * The organization binds these permissions to the resource's immutable ID so that reusing a name cannot
+   * transfer them to another resource. An empty list means no permissions are pinned.
    */
   readonly pinnedPermissions: ReadonlyArray<Permission>;
   /**
@@ -142,7 +138,7 @@ export interface ResourceTypeDefinition<
    * declares none; a type a provider defined before 0.16.0 has no such field, which declares none either.
    */
   readonly permissionCapabilities: PermissionCapabilities;
-  /** Which permission each function needs: the grant the component checks before any call to the system. */
+  /** Which permission the organization checks before invoking each CRUD function. */
   readonly requires: {
     readonly create: Permission;
     readonly get: Permission;
@@ -155,7 +151,7 @@ export interface ResourceTypeDefinition<
    * providers (e.g. wiring `package-registry.package` to `git-host.repository`) when an organization deploys.
    */
   readonly setup: Option.Option<Setup>;
-  /** The type's own functions, beyond the five every type has (and optional `setup`). */
+  /** The type's own functions, beyond CRUD, name resolution and optional `setup`. */
   readonly operations: Operations;
   /** Typed events a connector may emit for instances of this resource type (empty when the type emits none). */
   readonly events: Events;
@@ -221,7 +217,7 @@ interface OperationCommon<Permission extends string = string> {
 }
 
 /**
- * A function of a resource type that is none of `create`, `get`, `list`, `update` and `remove`. One acts on a resource,
+ * A custom function beyond CRUD, `resolve` and `setup`. One acts on a resource,
  * executes as a Convex `"action"`, and names no other id unless it says so, so spread `OPERATION_DEFAULTS` first.
  *
  * Set `execution: "mutation"` for ACID Convex database mutations, or `execution: "query"` (optionally with
@@ -518,7 +514,7 @@ export type SetupArgs<Setup extends SetupDefinition> = [Setup["resourceArguments
 
 /**
  * Builds the Convex property validators for a `setup` operation's own arguments (combining its typed
- * `resourceArguments` with its extra `args`). Connectors spread this alongside `{ connection, caller, id }` so runtime
+ * `resourceArguments` with its extra `args`). Connectors spread this alongside `{ connection, organization, id }` so runtime
  * validation, `convex codegen`, and `ResourceTypeApi` share one single source of truth.
  */
 export const setupArgValidators = (setup: SetupDefinition): PropertyValidators => {
@@ -539,15 +535,15 @@ export type OperationArgs<Operation extends OperationDefinition> = ObjectType<Op
  */
 export type ComponentName = FunctionReference<"query"> extends FunctionReference<"query", "public", infer _Args, infer _Returns, infer Name> ? Name : never;
 
-type Action<Name extends ComponentName, TArgs extends DefaultFunctionArgs, Returns> = FunctionReference<"action", "internal", TArgs, Returns, Name>;
-type Mutation<Name extends ComponentName, TArgs extends DefaultFunctionArgs, Returns> = FunctionReference<"mutation", "internal", TArgs, Returns, Name>;
-type Query<Name extends ComponentName, TArgs extends DefaultFunctionArgs, Returns> = FunctionReference<"query", "internal", TArgs, Returns, Name>;
 type Connection = Infer<typeof connection>;
 /** One resource type of one provider, as a sign-in requests it and a connection enables it. */
 export type ResourceTypeRef = Infer<typeof resourceTypeRef>;
-type Caller = Infer<typeof caller>;
 
 type WireArgs<T> = { -readonly [Field in keyof T]: T[Field] };
+export type ConnectionBinding = { connection: Connection; organization: string };
+
+/** The organization supplies the binding after authorization. Provider arguments cannot redefine it or supply a caller. */
+type BoundArgs<Args> = Extract<keyof Args, keyof ConnectionBinding | "caller"> extends never ? WireArgs<ConnectionBinding & Args> : never;
 
 type SetupOf<Type extends ResourceTypeDefinition> = Type["setup"] extends Option.Option<infer Setup extends SetupDefinition> ? Setup : never;
 
@@ -585,117 +581,106 @@ export type CliNamesOf<Provider extends ResourceProviderDefinition> = {
   };
 };
 
-type ResourceCrudApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = {
-  create: Action<Name, { connection: Connection; caller: Caller; spec: Infer<Type["spec"]> }, Infer<ReturnType<typeof ensuredOf<Type["resource"]>>>>;
-  get: Action<
-    Name,
-    { connection: Connection; caller: Caller; id: string },
-    { status: "found"; resource: Infer<Type["resource"]> } | Infer<typeof missing> | Infer<typeof refused>
-  >;
-  list: Action<
-    Name,
-    { connection: Connection; caller: Caller; parent: Infer<Type["parent"]> },
-    Infer<ReturnType<typeof listedOf<Type["resource"]>>> | Infer<typeof refused>
-  >;
-  update: Action<
-    Name,
-    { connection: Connection; caller: Caller; id: string; changes: Infer<Type["changes"]> },
-    Infer<ReturnType<typeof ensuredOf<Type["resource"]>>> | Infer<typeof missing>
-  >;
-  remove: Action<
-    Name,
-    { connection: Connection; caller: Caller; id: string },
-    { status: "removed" } | Infer<typeof missing> | Infer<typeof personNeeded> | Infer<typeof refused>
+type Ensured<Type extends ResourceTypeDefinition> = Infer<ReturnType<typeof ensuredOf<Type["resource"]>>>;
+
+export type Operation<Execution extends OperationExecution, Args, Result, Watchable extends boolean = false> = {
+  readonly execution: Execution;
+  readonly watchable: Watchable;
+  readonly args: Args;
+  readonly result: Result;
+};
+
+type OperationExecutionOf<Op> = Op extends { readonly execution: infer Execution extends OperationExecution } ? Execution : "action";
+type WatchableOf<Op> = Op extends { readonly execution: "query"; readonly watchable: infer Watchable extends boolean } ? Watchable : false;
+
+type SetupEntry<Setup extends SetupDefinition> = SetupDefinition extends Setup
+  ? Record<never, never>
+  : { setup: Operation<"action", BoundArgs<{ id: string } & SetupArgs<Setup>>, Infer<Setup["returns"]> | Infer<typeof refused>> };
+
+type SetupOperation<Setup extends SetupDefinition> = [Setup] extends [never] ? Record<never, never> : SetupEntry<Setup>;
+
+type CrudOperations<Type extends ResourceTypeDefinition> = {
+  create: Operation<"action", BoundArgs<{ spec: Infer<Type["spec"]> }>, Ensured<Type>>;
+  get: Operation<"action", BoundArgs<{ id: string }>, { status: "found"; resource: Infer<Type["resource"]> } | Infer<typeof missing> | Infer<typeof refused>>;
+  list: Operation<"action", BoundArgs<{ parent: Infer<Type["parent"]> }>, Infer<ReturnType<typeof listedOf<Type["resource"]>>> | Infer<typeof refused>>;
+  update: Operation<"action", BoundArgs<{ id: string; changes: Infer<Type["changes"]> }>, Ensured<Type> | Infer<typeof missing>>;
+  remove: Operation<"action", BoundArgs<{ id: string }>, { status: "removed" } | Infer<typeof missing> | Infer<typeof personNeeded> | Infer<typeof refused>>;
+  resolve: Operation<"action", BoundArgs<{ name: string }>, { status: "resolved"; immutableId: string } | { status: "not_found" } | Infer<typeof refused>>;
+};
+
+type CustomOperations<Type extends ResourceTypeDefinition> = {
+  [Key in keyof Type["operations"]]: Operation<
+    OperationExecutionOf<Type["operations"][Key]>,
+    BoundArgs<{ id: string } & OperationArgs<Type["operations"][Key]>>,
+    Infer<Type["operations"][Key]["returns"]> | Infer<typeof refused>,
+    WatchableOf<Type["operations"][Key]>
   >;
 };
 
-type OperationExecutionOf<Operation> = Operation extends { readonly execution: infer Execution extends OperationExecution } ? Execution : "action";
+/** The organization supplies the connection binding after authorizing each resource operation. */
+export type ResourceOperations<Type extends ResourceTypeDefinition> = CrudOperations<Type> & CustomOperations<Type> & SetupOperation<SetupOf<Type>>;
 
-type OperationFunction<
-  Name extends ComponentName,
-  Execution extends OperationExecution,
-  TArgs extends DefaultFunctionArgs,
-  Returns,
-> = Execution extends "mutation" ? Mutation<Name, TArgs, Returns> : Execution extends "query" ? Query<Name, TArgs, Returns> : Action<Name, TArgs, Returns>;
+type ConnectedOrganization = { status: "connected"; connection: Connection };
 
-type ResourceOperationsApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = {
-  [Operation in keyof Type["operations"]]: OperationFunction<
-    Name,
-    OperationExecutionOf<Type["operations"][Operation]>,
-    WireArgs<{ connection: Connection; caller: Caller; id: string } & OperationArgs<Type["operations"][Operation]>>,
-    Infer<Type["operations"][Operation]["returns"]> | Infer<typeof refused>
-  >;
-};
-
-/** What every function of a resource type takes and answers. `caller` is who asks: its grant is checked first. */
-export type ResourceTypeApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = [SetupOf<Type>] extends [never]
-  ? ResourceCrudApi<Type, Name> & ResourceOperationsApi<Type, Name>
-  : SetupOf<Type> extends infer Setup extends SetupDefinition
-    ? SetupDefinition extends Setup
-      ? ResourceCrudApi<Type, Name> & ResourceOperationsApi<Type, Name>
-      : ResourceCrudApi<Type, Name> & {
-          setup: Action<
-            Name,
-            WireArgs<{ connection: Connection; caller: Caller; id: string } & SetupArgs<Setup>>,
-            Infer<Setup["returns"]> | Infer<typeof refused>
-          >;
-        } & ResourceOperationsApi<Type, Name>
-    : ResourceCrudApi<Type, Name> & ResourceOperationsApi<Type, Name>;
-
-/**
- * The connection module every connector has. The component keeps each connection sealed and every grant, and no
- * function answers with what it seals. A credential reaches a connection only through `connect` (from connect code by
- * way of the server), and leaves it only for the outside system the connector acts on.
- */
-export type ConnectionApi<Name extends ComponentName> = {
-  /** Exchanges a sign-in that asked the system for `requested`, and refuses one whose credential doesn't cover it. */
-  connect: Action<
-    Name,
+/** The connector checks the organization's access to the connection. The organization owns caller permissions. */
+export type ConnectionOperations = {
+  connect: Operation<
+    "action",
     { organization: string; reach: Array<string>; blob: string; requested: Array<ResourceTypeRef> },
     Infer<typeof connected> | Infer<typeof refused>
   >;
-  /** What the system is asked for to cover `requested`, and what the credential it issues can do, before any sign-in. */
-  request: Query<Name, Infer<typeof requestArguments>, Infer<typeof credentialRequest> | Infer<typeof refused>>;
-  status: Query<Name, { connection: Connection; organization: string }, Infer<typeof connectionStatus> | Infer<typeof missing>>;
-  disconnect: Action<Name, Infer<typeof disconnectArguments>, Infer<typeof disconnected> | Infer<typeof refused> | Infer<typeof missing>>;
-  ofOrganization: Query<Name, { organization: string }, { status: "connected"; connection: Connection } | Infer<typeof missing> | Infer<typeof refused>>;
-  /** `resources`: the resource types the connection's sign-in requested, which are the only ones its functions serve. */
-  forOrganization: Query<Name, { organization: string }, Array<Infer<typeof organizationConnection>>>;
-  types: Query<Name, Infer<typeof noArguments>, Array<{ provider: string; type: string; permissions: Array<string> }>>;
-  /** A connection as it is sealed, for `importSealed` into another connector component of the same server. */
-  exportSealed: Query<Name, { connection: Connection; organization: string }, Infer<typeof exportedConnectionIfAny>>;
-  /** Stores a connection another connector component sealed, re-sealed for this one; the credential stays in component code. */
-  importSealed: Action<Name, Infer<typeof importedConnection>, Infer<typeof connected> | Infer<typeof refused>>;
-  /** Replaces every grant of one holder. */
-  allow: Mutation<Name, { connection: Connection; organization: string; holder: string; grants: Array<Infer<typeof grant>> }, Infer<typeof nothing>>;
-  /** Makes a credential for one job and one grant, or refuses; the token itself never leaves. */
-  issue: Action<
-    Name,
-    { connection: Connection; caller: Caller; grant: Infer<typeof grant>; job: Infer<typeof job> },
+  request: Operation<"query", Infer<typeof requestArguments>, Infer<typeof credentialRequest> | Infer<typeof refused>>;
+  status: Operation<"query", ConnectionBinding, Infer<typeof connectionStatus> | Infer<typeof missing>>;
+  disconnect: Operation<"action", Infer<typeof disconnectArguments>, Infer<typeof disconnected> | Infer<typeof refused> | Infer<typeof missing>>;
+  ofOrganization: Operation<"query", { organization: string }, ConnectedOrganization | Infer<typeof missing> | Infer<typeof refused>>;
+  forOrganization: Operation<"query", { organization: string }, Array<Infer<typeof organizationConnection>>>;
+  types: Operation<"query", Infer<typeof noArguments>, Array<{ provider: string; type: string; permissions: Array<string> }>>;
+  /** This sealed connection is for import into another connector component of the same server. */
+  exportSealed: Operation<"query", ConnectionBinding, Infer<typeof exportedConnectionIfAny>>;
+  importSealed: Operation<"action", Infer<typeof importedConnection>, Infer<typeof connected> | Infer<typeof refused>>;
+  /** A job receives a credential for one resource after the organization has authorized the grant. */
+  issue: Operation<
+    "action",
+    BoundArgs<{ grant: Pick<Infer<typeof grant>, "resourceType" | "instance" | "permission">; job: Infer<typeof job> }>,
     Infer<typeof issued> | Infer<typeof unavailable> | Infer<typeof refused>
   >;
 };
+
+type AnyOp<E extends OperationExecution, A, R> = Operation<E, A, R, boolean>;
+type Ref<E, A extends DefaultFunctionArgs, R, N extends ComponentName> = E extends OperationExecution ? FunctionReference<E, "internal", A, R, N> : never;
+type ConvexReference<Op, N extends ComponentName> = Op extends AnyOp<infer E, infer A extends DefaultFunctionArgs, infer R> ? Ref<E, A, R, N> : never;
+
+type ConvexModule<Operations, Name extends ComponentName> = { [Key in keyof Operations]: ConvexReference<Operations[Key], Name> };
+
+export type ResourceTypeApi<Type extends ResourceTypeDefinition, Name extends ComponentName> = ConvexModule<ResourceOperations<Type>, Name>;
+export type ConnectionApi<Name extends ComponentName> = ConvexModule<ConnectionOperations, Name>;
 
 type UnionToIntersection<U> = (U extends unknown ? (value: U) => void : never) extends (value: infer I) => void ? I : never;
 
 /** Every resource type of several providers, by name. Names are unique across them: `defineConnector` refuses a duplicate. */
 export type TypesOf<Providers extends ReadonlyArray<ResourceProviderDefinition>> = UnionToIntersection<Providers[number]["resourceTypes"]>;
 
-type ResourceModules<Types, Name extends ComponentName> = {
+export type ResourceModules<Types, Name extends ComponentName> = {
   [Type in keyof Types as Types[Type] extends ResourceTypeDefinition ? Types[Type]["module"] : never]: Types[Type] extends ResourceTypeDefinition
     ? ResourceTypeApi<Types[Type], Name>
     : never;
 };
 
-/** A provider's contract: what the build checks a connector's generated `ComponentApi` against. */
-export type ProviderComponentApi<Provider extends ResourceProviderDefinition, Name extends ComponentName = ComponentName> = {
-  connection: ConnectionApi<Name>;
-} & ResourceModules<Provider["resourceTypes"], Name>;
+export type { WorkerInvocation };
 
-/** The generated component API must implement the contract of each provider the connector declares. */
-export type ConnectorComponentApi<Providers extends ReadonlyArray<ResourceProviderDefinition>, Name extends ComponentName = ComponentName> = {
-  connection: ConnectionApi<Name>;
-} & ResourceModules<TypesOf<Providers>, Name>;
+/** Omit the runtime for Convex. For a Worker, supply the existing dispatcher type with `ComponentName` for the mount. */
+export type ProviderComponentApi<
+  Provider extends ResourceProviderDefinition,
+  Name extends ComponentName = ComponentName,
+  Runtime extends RuntimeFor<Name> = "convex",
+> = ComponentApi<Provider["resourceTypes"], Name, Runtime>;
+
+/** The connector implements the resource operations of all its providers. */
+export type ConnectorComponentApi<
+  Providers extends ReadonlyArray<ResourceProviderDefinition>,
+  Name extends ComponentName = ComponentName,
+  Runtime extends RuntimeFor<Name> = "convex",
+> = ComponentApi<TypesOf<Providers>, Name, Runtime>;
 
 /** The provider's resource type of that name. */
 export const getResourceType = (provider: ResourceProviderDefinition, name: string): Option.Option<ResourceTypeDefinition> =>

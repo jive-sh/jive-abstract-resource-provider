@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import type { FunctionReference } from "convex/server";
+import { describe, expect, expectTypeOf, test } from "bun:test";
+import type { FunctionArgs, FunctionReference, FunctionReturnType, GenericActionCtx, GenericDataModel } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Option, Predicate, Record, Result } from "effect";
+import type { ConnectionOperations, ResourceOperations, WorkerInvocation } from "../../index";
 import { isSafeId, segmentedId, type IdFormat, type ParsedId } from "./ids";
 import {
   defineProvider,
@@ -28,10 +29,23 @@ import {
   type ResourceProviderDefinition,
   type ResourceRef,
   type ResourceRefOf,
+  type ResourceTypeApi,
+  type ResourceTypeRef,
   type SetupArgs,
 } from "./provider";
 import { serializeObjectField, serializePropertyValidators, serializeValidator, type SerializedValidator } from "./serializer";
-import { ensuredOf, eventSchemaValidator, grant, resourceEventValidator, resourceRef, resourceRefOf, serializedEvent, unavailable } from "./validators";
+import {
+  ensuredOf,
+  eventSchemaValidator,
+  grant,
+  type job,
+  type noArguments,
+  resourceEventValidator,
+  resourceRef,
+  resourceRefOf,
+  serializedEvent,
+  unavailable,
+} from "./validators";
 
 const bucketId = segmentedId({
   parts: [
@@ -137,6 +151,44 @@ const packageRegistry = defineResourceProvider({
   },
 });
 
+// Structural fixture for the connector's dispatch boundary. The connector depends on this package.
+type Context = {
+  readonly organization: string;
+  readonly connector: string;
+  readonly connection: Option.Option<string>;
+  readonly requestId: string;
+  readonly reach: ReadonlyArray<string>;
+  readonly method: Option.Option<string>;
+  readonly receivedAt: number;
+  readonly idempotencyKey: Option.Option<string>;
+  readonly target:
+    | { readonly kind: "resource"; readonly resourceType: string; readonly operation: string }
+    | { readonly kind: "connection"; readonly action: "issue" | "schema" | "types" | "options" | "connect" }
+    | { readonly kind: "events"; readonly action: "poll" | "receive" };
+};
+
+type Mapping = {
+  readonly organizationUuid: string;
+  readonly organizationSlug: string;
+  readonly connector: string;
+  readonly active: boolean;
+  readonly callbackUrl: string;
+  readonly callbackKeyId: string;
+  readonly callbackSecretRef: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+};
+
+type SideEffects = { readonly events: ReadonlyArray<unknown>; readonly projectionDeltas: ReadonlyArray<unknown> };
+type Outcome =
+  | { readonly status: "ok"; readonly result: unknown; readonly sideEffects: SideEffects }
+  | { readonly status: "refused"; readonly reason: string; readonly sideEffects: SideEffects }
+  | { readonly status: "failed"; readonly code: string; readonly retryable: boolean; readonly message: string; readonly sideEffects: SideEffects };
+
+interface Dispatcher {
+  dispatch(context: Context, args: Readonly<Record<string, unknown>>, mapping: Mapping): Promise<Outcome>;
+}
+
 describe("provider DSL", () => {
   test("defineProvider is the exact same function as defineResourceProvider", () => {
     expect(defineProvider).toBe(defineResourceProvider);
@@ -148,6 +200,30 @@ describe("provider DSL", () => {
   test("getResourceType finds a declared type, and none by a name the provider doesn't declare", () => {
     expect(getResourceType(objectStore, "bucket")).toEqual(Option.some(objectStore.resourceTypes.bucket));
     for (const name of ["missing", "constructor", "toString", "__proto__"]) expect(getResourceType(objectStore, name)).toEqual(Option.none());
+  });
+
+  test("connection.types keeps the Convex query contract while Worker discovery identifies the full resource definition", () => {
+    type Discovery = ConnectorComponentApi<readonly [typeof objectStore], "store">["connection"]["types"];
+    type Rows = Array<{ provider: string; type: string; permissions: Array<string> }>;
+
+    expectTypeOf<ConnectionOperations["types"]["result"]>().toEqualTypeOf<Rows>();
+    expectTypeOf<Discovery>().toEqualTypeOf<FunctionReference<"query", "internal", Infer<typeof noArguments>, Rows, "store">>();
+
+    const workerResource = {
+      provider: "object-store",
+      resourceType: "bucket",
+      label: "Buckets",
+      description: "Object-store buckets",
+      permissions: ["read", "write"],
+    };
+    expectTypeOf(workerResource).toExtend<ResourceTypeRef>();
+    expectTypeOf(workerResource).not.toExtend<FunctionReturnType<Discovery>[number]>();
+
+    const bucket = Option.getOrThrow(getResourceType(objectStore, workerResource.resourceType));
+    expect(workerResource.provider).toBe(objectStore.kind);
+    expect(bucket.permissions).toEqual(workerResource.permissions);
+    expect(bucket.label).toBe(workerResource.label);
+    expect(bucket.description).toBe(workerResource.description);
   });
 
   test("pinnedPermissions is kept as the type declares it, and empty where it declares none", () => {
@@ -236,6 +312,120 @@ describe("provider DSL", () => {
     expect(createdIn.write({ account: "other", name: "other" }, parsed)).toEqual({ account: "acme", name: "logs" });
   });
 
+  test("resource calls and job credentials use the organization's connection without caller identity or grant writes", () => {
+    type Api = ConnectorComponentApi<readonly [typeof objectStore, typeof packageRegistry], "store">;
+    type Buckets = Api["buckets"];
+    type Bucket = typeof objectStore.resourceTypes.bucket;
+    type Resolve = FunctionReference<
+      "action",
+      "internal",
+      { connection: string; organization: string; name: string },
+      { status: "resolved"; immutableId: string } | { status: "not_found" } | { status: "refused"; reason: string },
+      "store"
+    >;
+
+    expectTypeOf<Buckets["resolve"]>().toEqualTypeOf<Resolve>();
+    expectTypeOf<Api["packages"]["resolve"]>().toEqualTypeOf<Resolve>();
+    expectTypeOf<FunctionArgs<Buckets["create"]>>().toEqualTypeOf<{ connection: string; organization: string; spec: Infer<Bucket["spec"]> }>();
+    expectTypeOf<FunctionArgs<Buckets["get"]>>().toEqualTypeOf<{ connection: string; organization: string; id: string }>();
+    expectTypeOf<FunctionArgs<Buckets["remove"]>>().toEqualTypeOf<FunctionArgs<Buckets["get"]>>();
+    expectTypeOf<FunctionArgs<Buckets["list"]>>().toEqualTypeOf<{ connection: string; organization: string; parent: Infer<Bucket["parent"]> }>();
+    expectTypeOf<FunctionArgs<Buckets["update"]>>().toEqualTypeOf<{
+      connection: string;
+      organization: string;
+      id: string;
+      changes: Infer<Bucket["changes"]>;
+    }>();
+    expectTypeOf<Api["connection"]>().not.toHaveProperty("allow");
+    expectTypeOf<FunctionArgs<Api["connection"]["issue"]>>().toEqualTypeOf<{
+      connection: string;
+      organization: string;
+      grant: { resourceType: string; instance: string; permission: string };
+      job: Infer<typeof job>;
+    }>();
+  });
+
+  test("custom arguments cannot supply a caller or override either part of the connection binding", () => {
+    type Bucket = typeof objectStore.resourceTypes.bucket;
+    type GetObject = Bucket["operations"]["getObject"];
+    type WithArgument<Key extends string> = Omit<Bucket, "operations"> & {
+      operations: { getObject: GetObject & { args: Record<Key, GetObject["args"]["key"]> } };
+    };
+    type Args<Key extends string> = FunctionArgs<ResourceTypeApi<WithArgument<Key>, "store">["getObject"]>;
+
+    expectTypeOf<Args<"caller">>().toBeNever();
+    expectTypeOf<Args<"connection">>().toBeNever();
+    expectTypeOf<Args<"organization">>().toBeNever();
+    expectTypeOf<Args<"version">>().toEqualTypeOf<{ connection: string; organization: string; id: string; key: string; version: string }>();
+  });
+
+  test("Worker dispatch pairs resource keys with arguments and preserves the raw gateway outcome", () => {
+    type Providers = readonly [typeof objectStore, typeof packageRegistry];
+    type Worker = ConnectorComponentApi<Providers, ComponentName, Dispatcher>;
+    type Store = ProviderComponentApi<typeof objectStore, ComponentName, Dispatcher>;
+    type WorkerCall = Parameters<Worker["dispatch"]>;
+    type StoreCall = Parameters<Store["dispatch"]>;
+    type Calls = WorkerInvocation<Providers, Dispatcher>;
+    type Read = Extract<Calls, { target: { resourceType: "bucket"; operation: "getObject" } }>;
+    type Resolve = Extract<Calls, { target: { resourceType: "bucket"; operation: "resolve" } }>;
+    type Issue = Extract<Calls, { target: { kind: "connection"; action: "issue" } }>;
+    type Success<Case extends { outcome: Outcome }> = Extract<Case["outcome"], { status: "ok" }> extends { result: infer Result } ? Result : never;
+
+    expectTypeOf<Read["execution"]>().toEqualTypeOf<"action">();
+    expectTypeOf<Read["watchable"]>().toEqualTypeOf<false>();
+    expectTypeOf<Success<Read>>().toEqualTypeOf<Infer<typeof objectStore.resourceTypes.bucket.operations.getObject.returns>>();
+    expectTypeOf<Success<Resolve>>().toEqualTypeOf<{ status: "resolved"; immutableId: string } | { status: "not_found" }>();
+    expectTypeOf<Exclude<Read["outcome"], { status: "ok" }>>().toEqualTypeOf<Exclude<Outcome, { status: "ok" }>>();
+    expectTypeOf<Outcome>().not.toMatchTypeOf<Read["outcome"]>();
+    expectTypeOf<Read["outcome"]["sideEffects"]>().toEqualTypeOf<SideEffects>();
+    expectTypeOf<Success<Issue>>().toEqualTypeOf<Exclude<ConnectionOperations["issue"]["result"], { status: "refused" }>>();
+    expectTypeOf<Extract<Calls, { target: { resourceType: "bucket"; operation: "setup" } }>>().toBeNever();
+    expectTypeOf<Extract<Calls, { target: { kind: "connection" } }>["target"]["action"]>().toEqualTypeOf<"issue">();
+    expectTypeOf<ProviderComponentApi<typeof objectStore, "store">>().not.toHaveProperty("dispatch");
+    expectTypeOf<FunctionReference<"action">>().not.toExtend<Dispatcher>();
+
+    const checkDispatch = (raw: Dispatcher, context: Context, mapping: Mapping, pipelineJob: Infer<typeof job>) => {
+      const worker: Worker = raw;
+      const store: Store = raw;
+      const target = { kind: "resource", resourceType: "bucket", operation: "getObject" } as const;
+      const args = { id: "acme/logs", key: "build.log" };
+      const fromArgs = store.dispatch({ ...context, target }, { ...args, connection: "store-1" }, mapping);
+      expectTypeOf(fromArgs).toEqualTypeOf<Promise<Outcome>>();
+      expectTypeOf<[Context & { readonly target: typeof target }, typeof args, Mapping]>().not.toExtend<WorkerCall>();
+      if (Option.isNone(context.connection)) return;
+      const bound = { ...context, connection: context.connection };
+      const read = { ...bound, target };
+      const resolve = { ...bound, target: { ...target, operation: "resolve" } } as const;
+      const setup = { ...bound, target: { kind: "resource", resourceType: "package", operation: "setup" } } as const;
+      const issue = { ...bound, target: { kind: "connection", action: "issue" } } as const;
+      const repository = { provider: "git-host", resourceType: "repository", id: "acme/site" } as const;
+      const linked = { id: "@acme/site", environment: "production", repository };
+      const jobGrant = { resourceType: "package", instance: linked.id, permission: "publish" };
+      expectTypeOf(worker.dispatch(read, args, mapping)).toEqualTypeOf<Promise<Outcome>>();
+      expectTypeOf(worker.dispatch(resolve, { name: "acme/logs" }, mapping)).toEqualTypeOf<Promise<Outcome>>();
+      expectTypeOf(worker.dispatch(setup, linked, mapping)).toEqualTypeOf<Promise<Outcome>>();
+      expectTypeOf(worker.dispatch(issue, { grant: jobGrant, job: pipelineJob }, mapping)).toEqualTypeOf<Promise<Outcome>>();
+      type WrongModuleTarget = { readonly kind: "resource"; readonly resourceType: "buckets"; readonly operation: "getObject" };
+      type WrongProviderLinked = Omit<typeof linked, "repository"> & {
+        readonly repository: Omit<typeof repository, "provider"> & { readonly provider: "object-store" };
+      };
+      type AllowTarget = { readonly kind: "connection"; readonly action: "allow" };
+      type AllowContext = Omit<typeof bound, "target"> & { readonly target: AllowTarget };
+      type AllowArgs = { readonly grant: typeof jobGrant; readonly job: Infer<typeof job> };
+      expectTypeOf<[typeof setup, typeof linked, Mapping]>().not.toExtend<StoreCall>();
+      expectTypeOf<[Omit<typeof bound, "target"> & { readonly target: WrongModuleTarget }, typeof args, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[typeof resolve, typeof args, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[typeof read, { readonly id: string }, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[typeof setup, WrongProviderLinked, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[typeof read, typeof args & { readonly organization: string }, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[typeof read, typeof args & { readonly caller: string }, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[typeof read, typeof args]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[typeof issue, { readonly job: Infer<typeof job> }, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[AllowContext, AllowArgs, Mapping]>().not.toExtend<WorkerCall>();
+    };
+    expectTypeOf(checkDispatch).toBeFunction();
+  });
+
   test("ProviderComponentApi and ConnectorComponentApi derive typed modules, omit setup when undeclared, and type setup when declared", () => {
     type StoreApi = ProviderComponentApi<typeof objectStore>;
     type MultiApi = ConnectorComponentApi<readonly [typeof objectStore, typeof packageRegistry]>;
@@ -308,7 +498,7 @@ describe("provider DSL", () => {
 
     const generatedSetupArgs = v.object({
       connection: v.string(),
-      caller: v.object({ holder: v.string(), organization: v.string() }),
+      organization: v.string(),
       id: v.string(),
       repository: resourceRefOf("git-host", "repository"),
       mirror: v.optional(resourceRefOf("git-host", "repository")),
@@ -323,7 +513,7 @@ describe("provider DSL", () => {
       Infer<ReturnType<typeof ensuredOf<typeof packageResource>>>,
       ComponentName
     >;
-    const _assertSetupMatchesCodegen = (ref: GeneratedSetupRef): RegistryApi["packages"]["setup"] => ref;
+    expectTypeOf<RegistryApi["packages"]["setup"]>().toEqualTypeOf<GeneratedSetupRef>();
     const _assertMultiSetup = (ref: MultiApi["packages"]["setup"]): RegistryApi["packages"]["setup"] => ref;
 
     const _assertModules: keyof StoreApi = "buckets";
@@ -357,13 +547,14 @@ describe("provider DSL", () => {
       _setupArgsMirrorRejectsNonStringImmutableId,
     ]).toEqual([false, false, false, false, false, false]);
     expect(generatedSetupArgs.kind).toBe("object");
-    expect(typeof _assertSetupMatchesCodegen).toBe("function");
     expect(typeof _assertMultiSetup).toBe("function");
   });
 
-  test("does not export an offer validator from validators or the public entry", async () => {
+  test("omits caller and offer validators from the public API", async () => {
     const publicExports: Record<string, unknown> = await import("../../index");
     const validatorExports: Record<string, unknown> = await import("./validators");
+    expect(Record.has(publicExports, "caller")).toBe(false);
+    expect(Record.has(validatorExports, "caller")).toBe(false);
     expect(Record.has(publicExports, "offer")).toBe(false);
     expect(Record.has(validatorExports, "offer")).toBe(false);
   });
@@ -545,8 +736,35 @@ describe("provider DSL", () => {
 
     type Api = ProviderComponentApi<typeof workpool>;
     type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
-    type Common = { connection: string; caller: { holder: string; organization: string }; id: string };
+    type Common = { connection: string; organization: string; id: string };
     type Refused = { status: "refused"; reason: string };
+
+    type Task = ResourceOperations<typeof workpool.resourceTypes.task>;
+    type Calls = WorkerInvocation<readonly [typeof workpool], Dispatcher>;
+    type Claim = Extract<Calls, { target: { resourceType: "task"; operation: "claim" } }>;
+    type Watch = Extract<Calls, { target: { resourceType: "task"; operation: "watch" } }>;
+    expectTypeOf<Task["claim"]["args"]>().toEqualTypeOf<FunctionArgs<Api["tasks"]["claim"]>>();
+    expectTypeOf<Task["watch"]["result"]>().toEqualTypeOf<FunctionReturnType<Api["tasks"]["watch"]>>();
+    expectTypeOf<Claim["execution"]>().toEqualTypeOf<"mutation">();
+    expectTypeOf<Watch["execution"]>().toEqualTypeOf<"query">();
+    expectTypeOf<Watch["watchable"]>().toEqualTypeOf<true>();
+    expectTypeOf<Task["peek"]["watchable"]>().toEqualTypeOf<false>();
+    expectTypeOf<Extract<Claim["outcome"], { status: "ok" }>["result"]>().toEqualTypeOf<{ ok: boolean }>();
+
+    const checkInvocation = (ctx: GenericActionCtx<GenericDataModel>, api: Api) => {
+      const args = { organization: "acme", connection: "workpool", id: "task-1" };
+      const claim = ctx.runMutation(api.tasks.claim, { ...args, leaseMs: 5000 });
+      const watch = ctx.runQuery(api.tasks.watch, { ...args, limit: 10 });
+      const resolve = ctx.runAction(api.tasks.resolve, { organization: "acme", connection: "workpool", name: "task-1" });
+      expectTypeOf(claim).toEqualTypeOf<Promise<{ ok: boolean } | Refused>>();
+      expectTypeOf(watch).toEqualTypeOf<Promise<Array<string> | Refused>>();
+      expectTypeOf(resolve).toEqualTypeOf<Promise<Task["resolve"]["result"]>>();
+      expectTypeOf<Api["tasks"]["claim"]>().not.toExtend<Parameters<typeof ctx.runQuery>[0]>();
+      expectTypeOf<Api["tasks"]["watch"]>().not.toExtend<Parameters<typeof ctx.runAction>[0]>();
+      expectTypeOf<{ connection: string; id: string; leaseMs: number }>().not.toExtend<FunctionArgs<Api["tasks"]["claim"]>>();
+      expectTypeOf<{ organization: string; connection: string; id: string; leaseMs: string }>().not.toExtend<FunctionArgs<Api["tasks"]["claim"]>>();
+    };
+    expectTypeOf(checkInvocation).toBeFunction();
 
     const _legacyIsAction: Equal<
       Api["tasks"]["legacyOp"],
@@ -561,7 +779,7 @@ describe("provider DSL", () => {
       FunctionReference<
         "mutation",
         "internal",
-        { connection: string; caller: { holder: string; organization: string }; id: string; leaseMs: number },
+        { connection: string; organization: string; id: string; leaseMs: number },
         { ok: boolean } | Refused,
         ComponentName
       >
@@ -569,13 +787,7 @@ describe("provider DSL", () => {
     const _inspectIsQuery: Equal<Api["tasks"]["inspect"], FunctionReference<"query", "internal", Common, { state: string } | Refused, ComponentName>> = true;
     const _watchIsQuery: Equal<
       Api["tasks"]["watch"],
-      FunctionReference<
-        "query",
-        "internal",
-        { connection: string; caller: { holder: string; organization: string }; id: string; limit: number },
-        Array<string> | Refused,
-        ComponentName
-      >
+      FunctionReference<"query", "internal", { connection: string; organization: string; id: string; limit: number }, Array<string> | Refused, ComponentName>
     > = true;
 
     expect([_legacyIsAction, _explicitIsAction, _claimIsMutation, _inspectIsQuery, _watchIsQuery]).toEqual([true, true, true, true, true]);

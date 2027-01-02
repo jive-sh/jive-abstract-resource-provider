@@ -43,6 +43,7 @@ export {
   type CliNamesOf,
   type ComponentName,
   type ConnectionApi,
+  type ConnectionOperations,
   type ConnectorComponentApi,
   type EventDefinition,
   type EventNamesOf,
@@ -54,6 +55,7 @@ export {
   type ProviderComponentApi,
   type ProviderDefinition,
   type ResourceEvent,
+  type ResourceOperations,
   type ResourceProviderDefinition,
   type ResourceRef,
   type ResourceRefOf,
@@ -65,10 +67,10 @@ export {
   type SetupResourceArgument,
   type Shape,
   type TypesOf,
+  type WorkerInvocation,
 } from "./internal/public/provider";
 
 export {
-  caller,
   connected,
   connection,
   credentialRequest,

@@ -46,6 +46,7 @@ export const RESERVED_OPERATION_ARGUMENTS = [
   "id",
   "parts",
   "connection",
+  "organization",
   "caller",
   "token",
   "ctx",
@@ -287,6 +288,7 @@ interface ResourceInputs {
 
 const reservedOperationError = ({ name, typeLabel }: { readonly name: string; readonly typeLabel: string }): Option.Option<string> => {
   if (STANDARD_CRUD_ACTIONS.some((action) => action === name)) return Option.some(`collides with standard CRUD action "${name}"`);
+  if (name === "resolve") return Option.some(`collides with standard action "${name}"`);
   if (name === SETUP_ACTION) {
     return Option.some(`collides with reserved lifecycle action "${SETUP_ACTION}"; declare setup on ${typeLabel}.${SETUP_ACTION} instead`);
   }
