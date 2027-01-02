@@ -646,13 +646,9 @@ export type ConnectionOperations = {
   >;
 };
 
-type ConvexFn<E, Args extends DefaultFunctionArgs, R, Name extends ComponentName> = E extends OperationExecution
-  ? FunctionReference<E, "internal", Args, R, Name>
-  : never;
-
-type ConvexReference<Op, Name extends ComponentName> = Op extends Operation<infer E, infer Args extends DefaultFunctionArgs, infer R, boolean>
-  ? ConvexFn<E, Args, R, Name>
-  : never;
+type AnyOp<E extends OperationExecution, A, R> = Operation<E, A, R, boolean>;
+type Ref<E, A extends DefaultFunctionArgs, R, N extends ComponentName> = E extends OperationExecution ? FunctionReference<E, "internal", A, R, N> : never;
+type ConvexReference<Op, N extends ComponentName> = Op extends AnyOp<infer E, infer A extends DefaultFunctionArgs, infer R> ? Ref<E, A, R, N> : never;
 
 type ConvexModule<Operations, Name extends ComponentName> = { [Key in keyof Operations]: ConvexReference<Operations[Key], Name> };
 

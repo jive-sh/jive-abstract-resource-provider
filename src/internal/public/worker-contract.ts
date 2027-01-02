@@ -37,9 +37,8 @@ type ArgsBoundDispatch<Context, Args, Mapping> = [context: Context, args: Worker
 // The dispatcher accepts the connection from either source and checks equality when both are present.
 type DispatchParameters<Context, Args, Mapping> = ContextBoundDispatch<Context, Args, Mapping> | ArgsBoundDispatch<Context, Args, Mapping>;
 
-type ValidatedOutcome<Outcome, Result> = Outcome extends { readonly status: "ok" }
-  ? Omit<Outcome, "result"> & { readonly result: Exclude<Result, Infer<typeof refused>> }
-  : Outcome;
+type OkOutcome<Outcome, Result> = Omit<Outcome, "result"> & { readonly result: Exclude<Result, Infer<typeof refused>> };
+type ValidatedOutcome<Outcome, Result> = Outcome extends { readonly status: "ok" } ? OkOutcome<Outcome, Result> : Outcome;
 
 type DispatchContext<Dispatcher extends WorkerDispatcher, Target> = Parameters<Dispatcher["dispatch"]>[0] & { readonly target: Target };
 
@@ -51,11 +50,8 @@ type WorkerCaseRecord<Dispatcher extends WorkerDispatcher, Target, Execution, Ar
   readonly outcome: ValidatedOutcome<Awaited<ReturnType<Dispatcher["dispatch"]>>, Result>;
 };
 
-type WorkerCaseForArgs<D extends WorkerDispatcher, Target, E, Args, R, W> = [Args] extends [never] ? never : WorkerCaseRecord<D, Target, E, Args, R, W>;
-
-type WorkerCase<D extends WorkerDispatcher, Target, Op> = Op extends Operation<infer E, infer Args, infer R, infer W>
-  ? WorkerCaseForArgs<D, Target, E, Args, R, W>
-  : never;
+type CaseForArgs<D extends WorkerDispatcher, T, E, A, R, W> = [A] extends [never] ? never : WorkerCaseRecord<D, T, E, A, R, W>;
+type WorkerCase<D extends WorkerDispatcher, T, Op> = Op extends Operation<infer E, infer A, infer R, infer W> ? CaseForArgs<D, T, E, A, R, W> : never;
 
 type ResourceTarget<Resource extends string, Key extends string> = { readonly kind: "resource"; readonly resourceType: Resource; readonly operation: Key };
 
