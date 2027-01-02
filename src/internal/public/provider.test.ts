@@ -220,7 +220,7 @@ describe("provider DSL", () => {
     expectTypeOf(workerResource).not.toExtend<FunctionReturnType<Discovery>[number]>();
 
     const bucket = Option.getOrThrow(getResourceType(objectStore, workerResource.resourceType));
-    expect(objectStore.kind).toBe(workerResource.provider);
+    expect(workerResource.provider).toBe(objectStore.kind);
     expect(bucket.permissions).toEqual(workerResource.permissions);
     expect(bucket.label).toBe(workerResource.label);
     expect(bucket.description).toBe(workerResource.description);
@@ -410,9 +410,10 @@ describe("provider DSL", () => {
         readonly repository: Omit<typeof repository, "provider"> & { readonly provider: "object-store" };
       };
       type AllowTarget = { readonly kind: "connection"; readonly action: "allow" };
+      type AllowContext = Omit<typeof bound, "target"> & { readonly target: AllowTarget };
       type AllowArgs = { readonly grant: typeof jobGrant; readonly job: Infer<typeof job> };
       expectTypeOf<[typeof setup, typeof linked, Mapping]>().not.toExtend<StoreCall>();
-      expectTypeOf<[typeof bound & { readonly target: WrongModuleTarget }, typeof args, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[Omit<typeof bound, "target"> & { readonly target: WrongModuleTarget }, typeof args, Mapping]>().not.toExtend<WorkerCall>();
       expectTypeOf<[typeof resolve, typeof args, Mapping]>().not.toExtend<WorkerCall>();
       expectTypeOf<[typeof read, { readonly id: string }, Mapping]>().not.toExtend<WorkerCall>();
       expectTypeOf<[typeof setup, WrongProviderLinked, Mapping]>().not.toExtend<WorkerCall>();
@@ -420,7 +421,7 @@ describe("provider DSL", () => {
       expectTypeOf<[typeof read, typeof args & { readonly caller: string }, Mapping]>().not.toExtend<WorkerCall>();
       expectTypeOf<[typeof read, typeof args]>().not.toExtend<WorkerCall>();
       expectTypeOf<[typeof issue, { readonly job: Infer<typeof job> }, Mapping]>().not.toExtend<WorkerCall>();
-      expectTypeOf<[typeof bound & { readonly target: AllowTarget }, AllowArgs, Mapping]>().not.toExtend<WorkerCall>();
+      expectTypeOf<[AllowContext, AllowArgs, Mapping]>().not.toExtend<WorkerCall>();
     };
     expectTypeOf(checkDispatch).toBeFunction();
   });
