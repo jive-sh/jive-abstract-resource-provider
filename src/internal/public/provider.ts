@@ -598,22 +598,26 @@ type SetupOperation<Setup extends SetupDefinition> = [Setup] extends [never]
     ? Record<never, never>
     : { setup: Operation<"action", BoundArgs<{ id: string } & SetupArgs<Setup>>, Infer<Setup["returns"]> | Infer<typeof refused>> };
 
-/** The organization supplies the connection binding after authorizing each resource operation. */
-export type ResourceOperations<Type extends ResourceTypeDefinition> = {
+type CrudOperations<Type extends ResourceTypeDefinition> = {
   create: Operation<"action", BoundArgs<{ spec: Infer<Type["spec"]> }>, Ensured<Type>>;
   get: Operation<"action", BoundArgs<{ id: string }>, { status: "found"; resource: Infer<Type["resource"]> } | Infer<typeof missing> | Infer<typeof refused>>;
   list: Operation<"action", BoundArgs<{ parent: Infer<Type["parent"]> }>, Infer<ReturnType<typeof listedOf<Type["resource"]>>> | Infer<typeof refused>>;
   update: Operation<"action", BoundArgs<{ id: string; changes: Infer<Type["changes"]> }>, Ensured<Type> | Infer<typeof missing>>;
   remove: Operation<"action", BoundArgs<{ id: string }>, { status: "removed" } | Infer<typeof missing> | Infer<typeof personNeeded> | Infer<typeof refused>>;
   resolve: Operation<"action", BoundArgs<{ name: string }>, { status: "resolved"; immutableId: string } | { status: "not_found" } | Infer<typeof refused>>;
-} & {
+};
+
+type CustomOperations<Type extends ResourceTypeDefinition> = {
   [Key in keyof Type["operations"]]: Operation<
     OperationExecutionOf<Type["operations"][Key]>,
     BoundArgs<{ id: string } & OperationArgs<Type["operations"][Key]>>,
     Infer<Type["operations"][Key]["returns"]> | Infer<typeof refused>,
     WatchableOf<Type["operations"][Key]>
   >;
-} & SetupOperation<SetupOf<Type>>;
+};
+
+/** The organization supplies the connection binding after authorizing each resource operation. */
+export type ResourceOperations<Type extends ResourceTypeDefinition> = CrudOperations<Type> & CustomOperations<Type> & SetupOperation<SetupOf<Type>>;
 
 type ConnectedOrganization = { status: "connected"; connection: Connection };
 
@@ -664,21 +668,23 @@ type ResourceModules<Types, Name extends ComponentName> = {
 };
 
 // Infer the gateway's context, mapping and outcome from its dispatcher without importing the connector package here.
-type WorkerDispatcher = {
-  dispatch(
-    context: { readonly target: object; readonly organization: string; readonly connection: Option.Option<string> },
-    args: Readonly<Record<string, unknown>>,
-    mapping: { readonly organizationUuid: string; readonly organizationSlug: string; readonly connector: string },
-  ): Promise<{ readonly status: "ok" | "refused" | "failed"; readonly sideEffects: unknown }>;
-};
+type WorkerDispatchContext = { readonly target: object; readonly organization: string; readonly connection: Option.Option<string> };
+type WorkerDispatchMapping = { readonly organizationUuid: string; readonly organizationSlug: string; readonly connector: string };
+type WorkerDispatchOutcome = { readonly status: "ok" | "refused" | "failed"; readonly sideEffects: unknown };
+
+interface WorkerDispatcher {
+  dispatch(context: WorkerDispatchContext, args: Readonly<Record<string, unknown>>, mapping: WorkerDispatchMapping): Promise<WorkerDispatchOutcome>;
+}
 
 type Forbidden<Keys extends string> = ObjectType<{ readonly [Key in Keys]: Validator<never, "optional", never> }>;
 
 type WorkerArgs<Args> = Omit<Args, keyof ConnectionBinding> & Forbidden<"caller" | "organization">;
 
+type BoundContext<Context> = Context & { readonly connection: Option.Some<Connection> };
+
 // The dispatcher accepts the connection from either source and checks equality when both are present.
 type DispatchParameters<Context, Args, Mapping> =
-  | [context: Context & { readonly connection: Option.Some<Connection> }, args: WorkerArgs<Args> & Forbidden<"connection">, mapping: Mapping]
+  | [context: BoundContext<Context>, args: WorkerArgs<Args> & Forbidden<"connection">, mapping: Mapping]
   | [context: Context, args: WorkerArgs<Args> & Pick<ConnectionBinding, "connection">, mapping: Mapping];
 
 type ValidatedOutcome<Outcome, Result> = Outcome extends { readonly status: "ok" }
@@ -703,15 +709,16 @@ type WorkerCase<Dispatcher extends WorkerDispatcher, Target, Op> = Op extends Op
 
 type ResourceTarget<Resource extends string, Key extends string> = { readonly kind: "resource"; readonly resourceType: Resource; readonly operation: Key };
 
-type WorkerResourceCases<Dispatcher extends WorkerDispatcher, Resource extends string, Operations> = {
-  [Key in keyof Operations & string]: WorkerCase<Dispatcher, ResourceTarget<Resource, Key>, Operations[Key]>;
-}[keyof Operations & string];
+type WorkerResourceCaseMap<D extends WorkerDispatcher, R extends string, Ops> = { [K in keyof Ops & string]: WorkerCase<D, ResourceTarget<R, K>, Ops[K]> };
+type WorkerResourceCases<D extends WorkerDispatcher, R extends string, Ops> = WorkerResourceCaseMap<D, R, Ops>[keyof Ops & string];
 
-type WorkerResourceModules<Types, Dispatcher extends WorkerDispatcher> = {
+type WorkerResourceModuleMap<Types, D extends WorkerDispatcher> = {
   [Resource in keyof Types & string]: Types[Resource] extends ResourceTypeDefinition
-    ? WorkerResourceCases<Dispatcher, Resource, ResourceOperations<Types[Resource]>>
+    ? WorkerResourceCases<D, Resource, ResourceOperations<Types[Resource]>>
     : never;
-}[keyof Types & string];
+};
+
+type WorkerResourceModules<Types, D extends WorkerDispatcher> = WorkerResourceModuleMap<Types, D>[keyof Types & string];
 
 type WorkerCases<Types, Dispatcher extends WorkerDispatcher> =
   | WorkerCase<Dispatcher, { readonly kind: "connection"; readonly action: "issue" }, ConnectionOperations["issue"]>
